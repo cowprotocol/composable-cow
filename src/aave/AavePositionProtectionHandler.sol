@@ -7,7 +7,7 @@ import {IERC20} from "cowprotocol/contracts/interfaces/IERC20.sol";
 
 import {BaseConditionalOrder} from "../BaseConditionalOrder.sol";
 import {IConditionalOrder, IConditionalOrderGenerator} from "../interfaces/IConditionalOrder.sol";
-import {IAavePositionProtector} from "./interfaces/IAavePositionProtector.sol";
+import {IPositionProtectionOrderValidator} from "./interfaces/IPositionProtectionOrderValidator.sol";
 
 /// @notice Turns a repayment quote into a CoW sell order for a position protection rule.
 contract AavePositionProtectionHandler is BaseConditionalOrder {
@@ -15,7 +15,7 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
     struct Quote {
         uint256 sellAmount;
         uint256 buyAmount;
-        string appDataSuffix; // Exact JSON bytes after the rule ID in appData.
+        string appDataSuffix; // Exact JSON bytes after the setup ID in appData.
         uint32 validTo;
     }
 
@@ -32,16 +32,16 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
         Quote memory quote = abi.decode(offchainInput, (Quote));
         require(quote.buyAmount != 0, IConditionalOrder.OrderNotValid("invalid repayment quote"));
 
-        // ComposableCoW checks that this rule ID was registered for the order owner.
-        bytes32 ruleId = abi.decode(staticInput, (bytes32));
+        // ComposableCoW checks that the protector registered this setup.
+        bytes32 setupId = abi.decode(staticInput, (bytes32));
         (address sellToken, address buyToken) =
-            IAavePositionProtector(owner).validateOrder(ruleId, quote.sellAmount, quote.validTo, sender);
+            IPositionProtectionOrderValidator(owner).validateOrder(setupId, quote.sellAmount, quote.validTo, sender);
 
-        // The rule ID gives each borrower a distinct order hash even when two quotes match.
+        // Re-enabling protection changes the order hash even when the quote matches.
         bytes32 appData = keccak256(
             abi.encodePacked(
                 '{"metadata":{"utm":{"utmContent":"aave-rule-',
-                Strings.toHexString(uint256(ruleId), 32),
+                Strings.toHexString(uint256(setupId), 32),
                 '"',
                 quote.appDataSuffix
             )
