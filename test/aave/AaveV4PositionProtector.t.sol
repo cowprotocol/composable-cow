@@ -25,7 +25,7 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
     uint256 private constant COLLATERAL = 0;
     uint256 private constant DEBT = 1;
     uint256 private constant OTHER_DEBT = 2;
-    uint256 private constant HEALTH_FACTOR = 1.1e18;
+    uint64 private constant HEALTH_FACTOR = 1.1e18;
 
     address private borrower;
     address private spoke;
@@ -73,7 +73,7 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
         vm.mockCall(spoke, abi.encodeCall(ISpoke.ORACLE, ()), abi.encode(spoke));
 
         ruleId = _register(borrower, COLLATERAL, DEBT, 1 ether, 1500e6);
-        IAavePositionProtector.QuoteInputs memory inputs = protector.quoteInputs(ruleId);
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs(ruleId);
         assertEq(inputs.flashLender, lender);
         assertEq(inputs.collateralDebitBuffer, 2);
     }
@@ -84,7 +84,7 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
     {
         ISpoke.Reserve memory collateral = ISpoke(spoke).getReserve(sellReserve);
         address debt = ISpoke(spoke).getReserve(buyReserve).underlying;
-        uint256 cap = supplied / 10;
+        uint192 cap = uint192(supplied / 10);
 
         ISpoke.UserAccountData memory account;
         account.healthFactor = HEALTH_FACTOR;
@@ -116,22 +116,22 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
 
         vm.prank(user);
         return protector.registerProtection(
-            IAavePositionProtector.RuleConfig(
-                IERC20(collateral.underlying),
-                IERC20(debt),
-                HEALTH_FACTOR,
-                1.2e18,
-                cap,
-                uint32(block.timestamp + 1 hours),
-                300
-            )
+            IAavePositionProtector.PositionProtectionConfig({
+                collateralToken: IERC20(collateral.underlying),
+                triggerHF: HEALTH_FACTOR,
+                debtToken: IERC20(debt),
+                targetHF: 1.2e18,
+                cap: cap,
+                expiry: uint32(block.timestamp + 1 hours),
+                maxPriceDiscountBps: 300
+            })
         );
     }
 
     function test_twoBorrowersChooseDifferentPairsOnOneProtector() external {
         address otherBorrower = makeAddr("other borrower");
         bytes32 otherRuleId = _register(otherBorrower, DEBT, OTHER_DEBT, 2000e6, 750e8);
-        IAavePositionProtector.QuoteInputs memory inputs = protector.quoteInputs(otherRuleId);
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs(otherRuleId);
 
         assertEq(inputs.borrower, otherBorrower);
         assertEq(inputs.flashLender, lender);
@@ -145,7 +145,7 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
     }
 
     function test_registerRejectsUnlistedCollateral() external {
-        IAavePositionProtector.RuleConfig memory config = protector.quoteInputs(ruleId).config;
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs(ruleId).config;
         vm.prank(borrower);
         protector.cancel(ruleId);
 

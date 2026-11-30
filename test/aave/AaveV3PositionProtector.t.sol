@@ -79,14 +79,14 @@ abstract contract PoolFixture {
 contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture {
     using ReserveConfiguration for DataTypes.ReserveConfigurationMap;
 
-    uint256 private constant PRINCIPAL = 0.025 ether;
+    uint192 private constant PRINCIPAL = 0.025 ether;
     uint128 private constant PREMIUM_BPS = 5;
     uint256 private constant COLLATERAL = 0.0625 ether;
-    uint256 private constant CAP = 0.0275 ether;
+    uint192 private constant CAP = 0.0275 ether;
     uint256 private constant DEBT = 100e6;
     uint256 private constant PROCEEDS = 50e6;
-    uint256 private constant TRIGGER = 1.1e18;
-    uint256 private constant TARGET = 1.2e18;
+    uint64 private constant TRIGGER = 1.1e18;
+    uint64 private constant TARGET = 1.2e18;
     string private constant APP_DATA_SUFFIX = '}},"version":"1.15.0"}';
 
     struct Trade {
@@ -118,6 +118,11 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture {
         ruleId = _register(borrower, TARGET, CAP);
     }
 
+    function test_constructorRejectsMissingRegistry() external {
+        vm.expectRevert(IAavePositionProtector.InvalidDeployment.selector);
+        new AaveV3PositionProtector(handler, ComposableCoW(address(0)), IPool(address(this)), router);
+    }
+
     function test_quoteInputs_WaitForQuoteAndUsableReserves() external {
         vm.expectRevert(abi.encodeWithSelector(IConditionalOrder.PollTryNextBlock.selector, "repayment quote required"));
         _quote(ruleId, 0);
@@ -130,16 +135,16 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture {
         _mockReserve(false, true, false, false);
 
         _mockPool(IPool.getReserveNormalizedIncome.selector, 1.5e27);
-        IAavePositionProtector.QuoteInputs memory ready = protector.quoteInputs(ruleId);
+        IAavePositionProtector.PositionQuoteData memory ready = protector.quoteInputs(ruleId);
         assertEq(ready.flashLender, address(this));
         assertEq(ready.collateralDebitBuffer, 2);
     }
 
     function test_fill_RepaysAtTriggerAndUsesRuleOnce() external {
         Trade memory trade = _quote(ruleId, PROCEEDS);
-        IAavePositionProtector.QuoteInputs memory quote = protector.quoteInputs(ruleId);
+        IAavePositionProtector.PositionQuoteData memory quote = protector.quoteInputs(ruleId);
         assertEq(quote.healthFactor, TRIGGER);
-        assertEq(quote.liquidationThreshold, LIQUIDATION_THRESHOLD);
+        assertEq(quote.liquidationThresholdBps, LIQUIDATION_THRESHOLD);
         string memory prefix = '{"metadata":{"utm":{"utmContent":"aave-rule-';
         assertEq(trade.order.appData, keccak256(abi.encodePacked(prefix, vm.toString(ruleId), '"', APP_DATA_SUFFIX)));
 
@@ -304,15 +309,22 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture {
         assertEq(protector.quoteInputs(ruleId).flashLender, address(0));
     }
 
-    function _register(address owner, uint256 target, uint256 cap) private returns (bytes32) {
+    function _register(address owner, uint64 target, uint192 cap) private returns (bytes32) {
         expiry = uint32(block.timestamp + 1 hours);
-        IAavePositionProtector.RuleConfig memory config =
-            IAavePositionProtector.RuleConfig(weth, usdc, TRIGGER, target, cap, expiry, 300);
+        IAavePositionProtector.PositionProtectionConfig memory config = IAavePositionProtector.PositionProtectionConfig({
+            collateralToken: weth,
+            triggerHF: TRIGGER,
+            debtToken: usdc,
+            targetHF: target,
+            cap: cap,
+            expiry: expiry,
+            maxPriceDiscountBps: 300
+        });
         vm.prank(owner);
         return protector.registerProtection(config);
     }
 
-    function _replace(uint256 target, uint256 cap) private {
+    function _replace(uint64 target, uint192 cap) private {
         vm.prank(borrower);
         protector.cancel(ruleId);
         ruleId = _register(borrower, target, cap);

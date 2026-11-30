@@ -28,7 +28,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         BaseAavePositionProtector(handler_, registry, pool_, router_, address(pool_))
     {}
 
-    function _withdrawCollateral(address borrower, RuleConfig storage config, uint256 repayment)
+    function _withdrawCollateral(address borrower, PositionProtectionConfig storage config, uint256 repayment)
         internal
         override
         returns (uint256 spent)
@@ -61,7 +61,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         debtDecimals = IERC20Metadata(address(debt)).decimals();
     }
 
-    function _position(address borrower, RuleConfig storage config, bool forQuote)
+    function _position(address borrower, PositionProtectionConfig storage config, bool forQuote)
         internal
         view
         override
@@ -84,7 +84,8 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         ) return position;
 
         position.debt = IERC20(borrowed.variableDebtTokenAddress).balanceOf(borrower);
-        position.liquidationThreshold = collateral.configuration.getLiquidationThreshold();
+        // Aave stores the reserve's liquidation threshold in a 16-bit field.
+        position.liquidationThresholdBps = uint16(collateral.configuration.getLiquidationThreshold());
         // Quotes need the balance and a buffer for rounding shares up and assets down.
         if (
             forQuote && _canQuote(position, config) && _flashLoanAvailable(collateral.configuration)
@@ -96,11 +97,19 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         }
     }
 
-    function _repayDebt(address borrower, RuleConfig storage config, uint256 repayment) internal override {
+    function _repayDebt(address borrower, PositionProtectionConfig storage config, uint256 repayment)
+        internal
+        override
+    {
         pool.repay(address(config.debtToken), repayment, uint256(DataTypes.InterestRateMode.VARIABLE), borrower);
     }
 
-    function _debtBalance(address borrower, RuleConfig storage config) internal view override returns (uint256) {
+    function _debtBalance(address borrower, PositionProtectionConfig storage config)
+        internal
+        view
+        override
+        returns (uint256)
+    {
         return IERC20(pool.getReserveVariableDebtToken(address(config.debtToken))).balanceOf(borrower);
     }
 

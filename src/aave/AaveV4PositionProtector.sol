@@ -60,7 +60,7 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         taker = taker_;
     }
 
-    function _position(address borrower, RuleConfig storage config, bool forQuote)
+    function _position(address borrower, PositionProtectionConfig storage config, bool forQuote)
         internal
         view
         override
@@ -89,9 +89,9 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         if (supply.suppliedShares == 0) return p;
         ISpoke.Reserve memory reserve = spoke.getReserve(collateralReserveId);
         uint32 latest = reserve.dynamicConfigKey;
-        p.liquidationThreshold = spoke.getDynamicReserveConfig(collateralReserveId, latest).collateralFactor;
+        p.liquidationThresholdBps = spoke.getDynamicReserveConfig(collateralReserveId, latest).collateralFactor;
         // The current HF uses the position's saved factor. Withdrawal refreshes it to the latest one.
-        if (p.liquidationThreshold == 0) return p;
+        if (p.liquidationThresholdBps == 0) return p;
 
         uint32 saved = supply.dynamicConfigKey;
         if (saved != latest && spoke.getDynamicReserveConfig(collateralReserveId, saved).collateralFactor == 0) {
@@ -126,11 +126,19 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         return spoke.getUserAccountData(borrower).healthFactor;
     }
 
-    function _debtBalance(address borrower, RuleConfig storage config) internal view override returns (uint256) {
+    function _debtBalance(address borrower, PositionProtectionConfig storage config)
+        internal
+        view
+        override
+        returns (uint256)
+    {
         return spoke.getUserTotalDebt(reserves[config.debtToken].id, borrower);
     }
 
-    function _repayDebt(address borrower, RuleConfig storage config, uint256 repayment) internal override {
+    function _repayDebt(address borrower, PositionProtectionConfig storage config, uint256 repayment)
+        internal
+        override
+    {
         giver.repayOnBehalfOf(address(spoke), reserves[config.debtToken].id, repayment, borrower);
     }
 
@@ -149,7 +157,7 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         return (collateralPrice, debtPrice, collateral.decimals, debt.decimals);
     }
 
-    function _withdrawCollateral(address borrower, RuleConfig storage config, uint256 repayment)
+    function _withdrawCollateral(address borrower, PositionProtectionConfig storage config, uint256 repayment)
         internal
         override
         returns (uint256 spent)

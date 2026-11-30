@@ -3,41 +3,35 @@ pragma solidity ^0.8.30;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
-/// @title Shared Aave protection executor
-/// @notice Lets a borrower authorize one future CoW sale to repay their Aave debt.
-/// @dev The executor owns and receives the CoW order. The borrower owns the position and grants collateral permission.
+/// @notice Registers position protection and uses a CoW trade to repay the borrower's debt.
 interface IAavePositionProtector {
-    /// @notice Terms authorized by the borrower at registration.
-    /// @dev Both health factors use 18 decimals. The cap is in collateral base units and includes the Aave premium.
-    struct RuleConfig {
+    /// @notice The assets and limits the borrower approves when setting up protection.
+    struct PositionProtectionConfig {
         IERC20 collateralToken;
+        uint64 triggerHF; // Start protection at or below this health factor, scaled by 1e18.
         IERC20 debtToken;
-        uint256 triggerHF;
-        uint256 targetHF;
-        uint256 cap;
-        uint32 expiry; // Zero keeps the rule active until cancellation or use.
+        uint64 targetHF; // Minimum health factor after repayment, scaled by 1e18.
+        uint192 cap; // Maximum collateral spent, including the loan fee, in token base units.
+        uint32 expiry; // Zero keeps protection active until cancellation or a successful fill.
         uint16 maxPriceDiscountBps;
     }
 
-    /// @notice Aave position and market data needed to size a quote at one block.
-    /// @dev A zero flash lender indicates an ineligible rule. V4 debt includes the position's risk premium.
-    ///      The threshold is in BPS and uses the factor that will apply after withdrawal.
-    ///      The debit buffer bounds share rounding at the quote block, in collateral base units.
-    struct QuoteInputs {
+    /// @notice The position, token prices, and loan terms Watch Tower needs to size a trade.
+    struct PositionQuoteData {
         address borrower;
-        RuleConfig config;
-        uint256 healthFactor;
-        uint256 allowance;
-        address flashLender;
-        uint256 collateralBalance;
-        uint256 debtAmount;
-        uint256 liquidationThreshold;
-        uint128 premiumBps;
-        uint256 collateralPrice;
-        uint256 debtPrice;
+        uint16 liquidationThresholdBps; // The threshold Aave will use after withdrawal.
         uint8 collateralDecimals;
         uint8 debtDecimals;
-        uint256 collateralDebitBuffer;
+        address flashLender;
+        PositionProtectionConfig config;
+        uint128 premiumBps;
+        uint256 healthFactor;
+        uint256 allowance;
+        uint256 collateralBalance;
+        uint256 debtAmount;
+        uint256 collateralPrice;
+        uint256 debtPrice;
+        uint256 collateralDebitBuffer; // Extra collateral Aave may debit due to share rounding.
     }
 
     /// @notice The registry and router must use the same settlement domain, with a configured vault relayer.
@@ -67,57 +61,52 @@ interface IAavePositionProtector {
     /// @notice The settlement or repayment moved an unexpected balance or left an allowance.
     error UnexpectedTokenMovement();
     /// @notice A CoW fill reduced the borrower's debt and satisfied the rule.
-    /// @dev The same receipt contains the CoW Trade and Aave Repay and FlashLoan events.
-    /// @param ruleId ID of the rule that was consumed.
+    /// @param ruleId ID of the position protection rule that the fill used.
     /// @param collateralSpent Measured position debit, in collateral base units.
     /// @param finalHF Health factor after Aave collected the loan repayment, scaled by 1e18.
 
     event ProtectionUsed(bytes32 indexed ruleId, uint256 collateralSpent, uint256 finalHF);
 
-    /// @notice Registers a single ComposableCoW order for the caller.
-    /// @dev The caller must already have a supported position and grant the market's collateral permission.
-    ///      Cancel an active rule or wait for its configured expiry, if any, before registering another.
-    /// @param config The position's two assets, execution thresholds, cap, deadline, and price discount.
-    /// @return id The borrower's address followed by their next rule version, registered as static input.
-    function registerProtection(RuleConfig calldata config) external returns (bytes32 id);
+    /// @notice Registers a single position protection rule for a borrower and its ComposableCoW order.
+    /// @param config The assets and limits the borrower grants for protection.
+    /// @return id The position protection rule ID, which includes the borrower and rule version.
+    function registerProtection(PositionProtectionConfig calldata config) external returns (bytes32 id);
 
-    /// @notice Cancels the borrower's registered rule and removes its order from ComposableCoW.
-    /// @param ruleId ID of the rule to cancel.
+    /// @notice Cancels the borrower's position protection rule and removes its ComposableCoW order.
+    /// @param ruleId ID of the position protection rule to cancel.
     function cancel(bytes32 ruleId) external;
 
-    /// @notice Reads the rule and the Aave inputs for an eligible quote.
-    /// @param ruleId Rule to look up.
-    /// @return inputs Status and market data. A zero flash lender means the rule is ineligible.
-    function quoteInputs(bytes32 ruleId) external view returns (QuoteInputs memory inputs);
+    /// @notice Returns the balances, prices, and limits needed to size a repayment trade.
+    /// @param ruleId ID of the position protection rule to quote.
+    /// @return inputs The position, market, and loan data at the block being read.
+    function quoteInputs(bytes32 ruleId) external view returns (PositionQuoteData memory inputs);
 
-    /// @notice Makes the flash loan principal and actual premium available for Aave to collect.
-    /// @param asset The borrowed reserve asset.
-    /// @param amount The principal sent by the pool.
-    /// @param premium The premium charged by the pool, which may be zero.
-    /// @param initiator The account that requested the loan.
-    /// @param data The callback data supplied when the loan was requested.
-    /// @return accepted True when the pool can collect the repayment.
+    /// @notice Settles the CoW order after Aave sends the flash loan and sets aside the loan repayment.
+    /// @param asset Collateral token Aave lent.
+    /// @param amount Amount Aave lent before fees.
+    /// @param premium Fee Aave charged for this loan.
+    /// @param initiator Account that requested the loan from Aave.
+    /// @param data CoW settlement data to pass back to the flash-loan router.
+    /// @return accepted True when Aave can collect the loan and its fee.
     function executeOperation(address asset, uint256 amount, uint256 premium, address initiator, bytes calldata data)
         external
         returns (bool accepted);
 
-    /// @notice Borrows collateral from Aave and calls the configured router to settle the chosen protection order.
-    /// @dev Reads the rule from the ComposableCoW signature in the forwarded settlement.
-    /// @param lender The pool the router requested. It must match the configured Aave pool.
+    /// @notice Starts the Aave flash loan for the trade the router is settling.
+    /// @param lender Aave pool that lends the collateral.
     /// @param token Collateral token to borrow.
-    /// @param amount Flash loan principal, which must match the full fill's sell amount.
-    /// @param callbackData The router's settlement payload, forwarded unchanged.
+    /// @param amount Amount to borrow and sell in the CoW order.
+    /// @param callbackData CoW settlement data forwarded by the flash-loan router.
     function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData)
         external;
 
-    /// @notice Checks whether a quote can be signed or executed for the specified rule.
-    /// @dev CoW settlement also requires this rule and sell amount to match the running flash loan.
-    /// @param ruleId Rule ID committed by the ComposableCoW registration.
-    /// @param sellAmount Full-fill collateral sale amount and flash loan principal.
-    /// @param validTo Order expiry, which must be no later than the rule expiry when one is set.
-    /// @param sender Caller forwarded by ComposableCoW.
-    /// @return sellToken Collateral token that the order sells.
-    /// @return buyToken Debt token that the order buys.
+    /// @notice Checks the sale amount and order expiry against a position protection rule.
+    /// @param ruleId ID of the position protection rule carried by the order.
+    /// @param sellAmount Amount of collateral to sell.
+    /// @param validTo Last time the order may fill.
+    /// @param sender Caller forwarded by ComposableCoW, used to tell a preview from settlement.
+    /// @return sellToken Collateral token the order sells.
+    /// @return buyToken Debt token the order buys.
     function validateOrder(bytes32 ruleId, uint256 sellAmount, uint32 validTo, address sender)
         external
         view
