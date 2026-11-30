@@ -9,19 +9,17 @@ import {BaseConditionalOrder} from "../BaseConditionalOrder.sol";
 import {IConditionalOrder, IConditionalOrderGenerator} from "../interfaces/IConditionalOrder.sol";
 import {IAavePositionProtector} from "./interfaces/IAavePositionProtector.sol";
 
-/// @notice Generates a full-fill sell order for a registered rule on the shared executor.
+/// @notice Turns a repayment quote into a CoW sell order for a position protection rule.
 contract AavePositionProtectionHandler is BaseConditionalOrder {
-    /// @notice Amounts in token base units and an expiry for one fill.
-    /// @dev The watcher supplies the exact appData bytes after the authenticated rule ID.
+    /// @notice The amounts, order metadata, and expiry supplied with a repayment quote.
     struct Quote {
         uint256 sellAmount;
         uint256 buyAmount;
-        string appDataSuffix;
+        string appDataSuffix; // Exact JSON bytes after the rule ID in appData.
         uint32 validTo;
     }
 
     /// @inheritdoc IConditionalOrderGenerator
-    /// @dev The executor checks the standing rule. The signed sell amount equals the flash loan principal.
     function getTradeableOrder(
         address owner,
         address sender,
@@ -29,20 +27,17 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
         bytes calldata staticInput,
         bytes calldata offchainInput
     ) public view override returns (GPv2Order.Data memory) {
-        // Without a quote, ask pollers to keep the rule and try again.
+        // Keep watching the position until a quote is available.
         if (offchainInput.length == 0) revert IConditionalOrder.PollTryNextBlock("repayment quote required");
         Quote memory quote = abi.decode(offchainInput, (Quote));
-        if (quote.buyAmount == 0) {
-            revert IConditionalOrder.OrderNotValid("invalid repayment quote");
-        }
+        require(quote.buyAmount != 0, IConditionalOrder.OrderNotValid("invalid repayment quote"));
 
-        // ComposableCoW authenticates staticInput as part of the registered order.
+        // ComposableCoW checks that this rule ID was registered for the order owner.
         bytes32 ruleId = abi.decode(staticInput, (bytes32));
         (address sellToken, address buyToken) =
             IAavePositionProtector(owner).validateOrder(ruleId, quote.sellAmount, quote.validTo, sender);
 
-        // Borrowers share the same CoW owner, so bind the rule ID into the digest at the start of appData.
-        // Watch Tower writes the rest of the JSON in the same byte order.
+        // The rule ID gives each borrower a distinct order hash even when two quotes match.
         bytes32 appData = keccak256(
             abi.encodePacked(
                 '{"metadata":{"utm":{"utmContent":"aave-rule-',
