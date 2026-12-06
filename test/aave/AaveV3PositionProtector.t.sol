@@ -18,7 +18,7 @@ import {GPv2Order, GPv2Trade, GPv2Signing} from "cowprotocol/contracts/GPv2Settl
 import {FlashLoanRouter, Loan} from "../../lib/flash-loan-router/src/FlashLoanRouter.sol";
 import {ICowSettlement, IBorrower} from "../../lib/flash-loan-router/src/interface/IBorrower.sol";
 import {IERC20 as RouterToken} from "../../lib/flash-loan-router/src/vendored/IERC20.sol";
-import {AavePositionProtectionHandler} from "../../src/aave/AavePositionProtectionHandler.sol";
+import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol";
 import {AaveV3PositionProtector} from "../../src/aave/AaveV3PositionProtector.sol";
 import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
 import {ComposableCoW} from "../../src/ComposableCoW.sol";
@@ -121,7 +121,7 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
     ComposableCoW private registry;
     FlashLoanRouter private router;
     AaveV3PositionProtector private protector;
-    AavePositionProtectionHandler private immutable handler = new AavePositionProtectionHandler();
+    AavePositionProtection private immutable handler = new AavePositionProtection();
     uint32 private orderExpiry;
 
     function setUp() public override {
@@ -179,6 +179,19 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
             PROCEEDS,
             abi.encodeWithSelector(IAavePositionProtector.CollateralCapExceeded.selector)
         );
+    }
+
+    function test_fill_RejectsUnapprovedSellTokenBeforeBorrowing() external {
+        Trade memory trade = _quote(protector, ruleId, PROCEEDS);
+        (, ComposableCoW.PayloadStruct memory payload) =
+            abi.decode(trade.signature, (GPv2Order.Data, ComposableCoW.PayloadStruct));
+        AavePositionProtection.Quote memory quote = abi.decode(payload.offchainInput, (AavePositionProtection.Quote));
+        quote.sellToken = IERC20(makeAddr("unapprovedCollateral"));
+        payload.offchainInput = abi.encode(quote);
+        trade.order.sellToken = quote.sellToken;
+        trade.signature = abi.encode(trade.order, payload);
+
+        _assertFailedFill(trade, PROCEEDS, abi.encodeWithSelector(IAavePositionProtector.InvalidRule.selector));
     }
 
     function test_fill_RequiresSingleCollateralSingleDebtAndNoEMode() external {
@@ -459,14 +472,15 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         private
         returns (bytes32)
     {
-        IAavePositionProtector.PositionProtectionConfig memory config = IAavePositionProtector.PositionProtectionConfig({
-            market: address(pool),
-            collateralToken: weth,
-            triggerHF: TRIGGER,
-            debtToken: usdc,
-            targetHF: target,
-            maxOraclePriceDiscountBps: 300
-        });
+        IAavePositionProtector.PositionProtectionConfig memory config =
+            IAavePositionProtector.PositionProtectionConfig({
+                market: address(pool),
+                collateralToken: weth,
+                triggerHF: TRIGGER,
+                debtToken: usdc,
+                targetHF: target,
+                maxOraclePriceDiscountBps: 300
+            });
         vm.prank(ownerProtector.borrower());
         return ownerProtector.registerProtection(config);
     }
@@ -486,7 +500,17 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
     {
         bytes memory data = proceeds == 0
             ? bytes("")
-            : abi.encode(AavePositionProtectionHandler.Quote(WETH_SALE, proceeds, APP_DATA_SUFFIX, orderExpiry, principal));
+            : abi.encode(
+                AavePositionProtection.Quote(
+                    IERC20(address(weth)),
+                    IERC20(address(usdc)),
+                    WETH_SALE,
+                    proceeds,
+                    APP_DATA_SUFFIX,
+                    orderExpiry,
+                    principal
+                )
+            );
         IConditionalOrder.ConditionalOrderParams memory params =
             IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), abi.encode(id));
         (trade.order, trade.signature) =

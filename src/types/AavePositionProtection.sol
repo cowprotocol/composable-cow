@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0
 pragma solidity ^0.8.30;
 
-import {IAavePositionProtector} from "./interfaces/IAavePositionProtector.sol";
+import {IAavePositionProtector} from "../aave/interfaces/IAavePositionProtector.sol";
 import {ISpoke} from "aave-v4/src/spoke/interfaces/ISpoke.sol";
 import {IHub} from "aave-v4/src/hub/interfaces/IHub.sol";
 import {SpokeUtils} from "aave-v4/src/spoke/libraries/SpokeUtils.sol";
@@ -14,11 +14,10 @@ import {BaseConditionalOrder} from "../BaseConditionalOrder.sol";
 import {ComposableCoW} from "../ComposableCoW.sol";
 import {ERC1271Forwarder} from "../ERC1271Forwarder.sol";
 import {IConditionalOrder, IConditionalOrderGenerator} from "../interfaces/IConditionalOrder.sol";
-import {AaveProtectionSettlement} from "./AaveProtectionSettlement.sol";
-import {IPositionProtectionOrderValidator} from "./interfaces/IPositionProtectionOrderValidator.sol";
+import {AaveProtectionSettlement} from "../aave/AaveProtectionSettlement.sol";
 
 /// @notice Builds a full-fill buy order for the debt token needed to repay a flash loan.
-contract AavePositionProtectionHandler is BaseConditionalOrder {
+contract AavePositionProtection is BaseConditionalOrder {
     struct PortfolioValues {
         uint256 otherAdjustedCollateral;
         uint256 otherDebt;
@@ -114,6 +113,8 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
 
     /// @notice The amounts, order metadata, and expiry supplied with a repayment quote.
     struct Quote {
+        IERC20 sellToken;
+        IERC20 buyToken;
         uint256 sellAmount;
         uint256 buyAmount;
         string appDataSuffix; // Exact JSON bytes after the quoted rule and principal tag in appData.
@@ -125,29 +126,29 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
     function orderFromCallback(bytes calldata callbackData)
         external
         view
-        returns (uint256 sellLimit, uint256 buyAmount, bytes memory uid, uint256 loanPrincipal)
+        returns (GPv2Order.Data memory order, bytes memory uid, uint256 loanPrincipal)
     {
         bytes memory signature = AaveProtectionSettlement.orderSignature(callbackData, msg.sender);
-        (GPv2Order.Data memory order, ComposableCoW.PayloadStruct memory payload) =
-            abi.decode(signature, (GPv2Order.Data, ComposableCoW.PayloadStruct));
+        ComposableCoW.PayloadStruct memory payload;
+        (order, payload) = abi.decode(signature, (GPv2Order.Data, ComposableCoW.PayloadStruct));
         ERC1271Forwarder protector = ERC1271Forwarder(msg.sender);
         bytes32 digest = GPv2Order.hash(order, protector.composableCoW().domainSeparator());
         // This goes through the same registered rule, handler and digest check as a settlement signature.
         require(protector.isValidSignature(digest, signature) == protector.isValidSignature.selector);
         uid = new bytes(GPv2Order.UID_LENGTH);
         GPv2Order.packOrderUidParams(uid, digest, msg.sender, order.validTo);
-        return (order.sellAmount, order.buyAmount, uid, abi.decode(payload.offchainInput, (Quote)).loanPrincipal);
+        return (order, uid, abi.decode(payload.offchainInput, (Quote)).loanPrincipal);
     }
 
     /// @inheritdoc IConditionalOrderGenerator
     function getTradeableOrder(
         address owner,
-        address sender,
+        address,
         bytes32,
         bytes calldata staticInput,
         bytes calldata offchainInput
-    ) public view override returns (GPv2Order.Data memory) {
-        // Keep watching the position until a quote is available.
+    ) public pure override returns (GPv2Order.Data memory) {
+        // Watchtower must supply a quote.
         if (offchainInput.length == 0) revert IConditionalOrder.PollTryNextBlock("repayment quote required");
         Quote memory quote = abi.decode(offchainInput, (Quote));
         require(
@@ -157,9 +158,6 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
 
         // ComposableCoW checks that this rule ID was registered for the order owner.
         bytes32 ruleId = abi.decode(staticInput, (bytes32));
-        (address sellToken, address buyToken) =
-            IPositionProtectionOrderValidator(owner).validateOrder(ruleId, quote.sellAmount, quote.validTo, sender);
-
         // The signed order commits to the loan principal even if Aave's fee changes after quoting.
         bytes32 appData = keccak256(
             abi.encodePacked(
@@ -173,15 +171,14 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
         );
 
         return GPv2Order.Data({
-            sellToken: IERC20(sellToken),
-            buyToken: IERC20(buyToken),
+            sellToken: quote.sellToken,
+            buyToken: quote.buyToken,
             receiver: owner,
             sellAmount: quote.sellAmount,
             buyAmount: quote.buyAmount,
             validTo: quote.validTo,
             appData: appData,
-            // The sell limit includes the trading fee. The buy amount covers the Aave repayment.
-            feeAmount: 0,
+            feeAmount: 0, // Watchtower includes the CoW fee in sellAmount.
             kind: GPv2Order.KIND_BUY,
             partiallyFillable: false,
             sellTokenBalance: GPv2Order.BALANCE_ERC20,

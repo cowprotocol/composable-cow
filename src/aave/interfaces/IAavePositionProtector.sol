@@ -2,10 +2,9 @@
 pragma solidity ^0.8.30;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {IPositionProtectionOrderValidator} from "./IPositionProtectionOrderValidator.sol";
 
 /// @notice Protects one borrower's position by repaying debt with a collateral sale.
-interface IAavePositionProtector is IPositionProtectionOrderValidator {
+interface IAavePositionProtector {
     /// @notice The borrower's selected market and the policy for selling collateral.
     struct PositionProtectionConfig {
         address market; // The V3 Pool or V4 Spoke holding the position.
@@ -92,6 +91,5 @@ interface IAavePositionProtector is IPositionProtectionOrderValidator {
     /// @param token Debt token to borrow.
     /// @param amount Principal to repay on behalf of the borrower.
     /// @param callbackData CoW settlement data forwarded by the flash-loan router.
-    function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData)
-        external;
+    function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData) external;
 }

@@ -13,7 +13,7 @@ import {ISpoke, IHubBase, ReserveFlags} from "aave-v4/src/spoke/interfaces/ISpok
 import {ReserveFlagsMap} from "aave-v4/src/spoke/libraries/ReserveFlagsMap.sol";
 
 import {ICowSettlement, FlashLoanRouter} from "../../lib/flash-loan-router/src/FlashLoanRouter.sol";
-import {AavePositionProtectionHandler} from "../../src/aave/AavePositionProtectionHandler.sol";
+import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol";
 import {AaveV4PositionProtector} from "../../src/aave/AaveV4PositionProtector.sol";
 import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
 import {ComposableCoW} from "../../src/ComposableCoW.sol";
@@ -52,7 +52,7 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
         _mockReserve(spoke, COLLATERAL, makeAddr("collateral"), 18, 2000e8);
         _mockReserve(spoke, DEBT, makeAddr("debt"), 6, 1e8);
 
-        AavePositionProtectionHandler handler = new AavePositionProtectionHandler();
+        AavePositionProtection handler = new AavePositionProtection();
         ComposableCoW registry = new ComposableCoW(address(settlement));
         FlashLoanRouter router = new FlashLoanRouter(ICowSettlement(address(settlement)));
         bytes32 salt = keccak256(abi.encode(borrower));
@@ -102,7 +102,9 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
         vm.mockCall(market, abi.encodeCall(ISpoke.isPositionManager, (borrower, taker)), abi.encode(true));
         vm.mockCall(
             taker,
-            abi.encodeCall(ITakerPositionManager.withdrawAllowance, (market, sellReserve, borrower, address(protector))),
+            abi.encodeCall(
+                ITakerPositionManager.withdrawAllowance, (market, sellReserve, borrower, address(protector))
+            ),
             abi.encode(allowance)
         );
 

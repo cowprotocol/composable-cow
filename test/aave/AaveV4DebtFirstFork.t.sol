@@ -18,7 +18,7 @@ import {
 } from "cowprotocol/contracts/GPv2Settlement.sol";
 import {Loan, IBorrower, IERC20 as LoanToken} from "../../lib/flash-loan-router/src/library/Loan.sol";
 import {IFlashLoanRouter} from "../../lib/flash-loan-router/src/interface/IFlashLoanRouter.sol";
-import {AavePositionProtectionHandler} from "../../src/aave/AavePositionProtectionHandler.sol";
+import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol";
 import {AaveV4PositionProtector} from "../../src/aave/AaveV4PositionProtector.sol";
 import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
 import {ComposableCoW} from "../../src/ComposableCoW.sol";
@@ -71,7 +71,7 @@ contract AaveV4DebtFirstForkTest is Test {
 
     bool private forkEnabled;
     address private borrower;
-    AavePositionProtectionHandler private handler;
+    AavePositionProtection private handler;
     AaveV4PositionProtector private protector;
     bytes32 private rule;
 
@@ -90,7 +90,7 @@ contract AaveV4DebtFirstForkTest is Test {
         assertEq(SPOKE.getReserve(7).underlying, address(USDC));
         assertEq(LENDER.FLASHLOAN_PREMIUM_TOTAL(), 5);
         borrower = makeAddr("debt-first V4 borrower");
-        handler = new AavePositionProtectionHandler();
+        handler = new AavePositionProtection();
         protector = new AaveV4PositionProtector(handler, REGISTRY, LENDER, ROUTER, borrower, GIVER, TAKER);
 
         vm.deal(borrower, 0.0706 ether);
@@ -302,8 +302,7 @@ contract AaveV4DebtFirstForkTest is Test {
             IAavePositionProtector.PositionQuoteData memory inputs,
             uint256 collateral,
             uint256 debt,
-            bool triggered,
-            ,
+            bool triggered,,
             uint256 buffer,
             uint256 liquidity
         ) = protector.quoteInputsV4(rule);
@@ -351,9 +350,8 @@ contract AaveV4DebtFirstForkTest is Test {
         uint256 cash = USDC.balanceOf(lenderCash);
         bytes memory input = vm.envOr("SC608_FORK_QUOTE", bytes(""));
         Fill memory fill = input.length == 0 ? _preview(params.principal, params.collateralCap) : _previewInput(input);
-        uint256 principal = input.length == 0
-            ? params.principal
-            : abi.decode(input, (AavePositionProtectionHandler.Quote)).loanPrincipal;
+        uint256 principal =
+            input.length == 0 ? params.principal : abi.decode(input, (AavePositionProtection.Quote)).loanPrincipal;
         uint256 spent = input.length == 0 ? params.spent : fill.order.sellAmount;
         _run(fill, principal, spent, true);
         uint256 debit = weth - SPOKE.getUserSuppliedAssets(0, borrower);
@@ -555,7 +553,9 @@ contract AaveV4DebtFirstForkTest is Test {
         );
         uint256 buyAmount = principal + (principal * LENDER.FLASHLOAN_PREMIUM_TOTAL() + 9_999) / 10_000;
         bytes memory input = abi.encode(
-            AavePositionProtectionHandler.Quote(sellLimit, buyAmount, suffix, uint32(block.timestamp + 300), principal)
+            AavePositionProtection.Quote(
+                IERC20(WETH), IERC20(USDC), sellLimit, buyAmount, suffix, uint32(block.timestamp + 300), principal
+            )
         );
         return _previewInput(input);
     }

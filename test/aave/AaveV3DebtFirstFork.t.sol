@@ -4,6 +4,7 @@ pragma solidity ^0.8.30;
 import {Test} from "forge-std/Test.sol";
 import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20 as CowToken} from "cowprotocol/contracts/interfaces/IERC20.sol";
 import {IWETH} from "aave-v3-origin/contracts/helpers/interfaces/IWETH.sol";
 import {IPool, DataTypes} from "aave-v3-origin/contracts/interfaces/IPool.sol";
 import {IPoolAddressesProviderRegistry} from "aave-v3-origin/contracts/interfaces/IPoolAddressesProviderRegistry.sol";
@@ -20,7 +21,7 @@ import {
 } from "cowprotocol/contracts/GPv2Settlement.sol";
 import {Loan, IBorrower, IERC20 as LoanToken} from "../../lib/flash-loan-router/src/library/Loan.sol";
 import {IFlashLoanRouter} from "../../lib/flash-loan-router/src/interface/IFlashLoanRouter.sol";
-import {AavePositionProtectionHandler} from "../../src/aave/AavePositionProtectionHandler.sol";
+import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol";
 import {AaveV3PositionProtector} from "../../src/aave/AaveV3PositionProtector.sol";
 import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
 import {ComposableCoW} from "../../src/ComposableCoW.sol";
@@ -56,7 +57,7 @@ abstract contract AaveV3DebtFirstFixture is Test {
         bytes uid;
     }
 
-    AavePositionProtectionHandler internal handler;
+    AavePositionProtection internal handler;
     AaveV3PositionProtector internal protector;
     IERC20 internal aWeth;
     IERC20 internal variableUsdc;
@@ -86,7 +87,7 @@ abstract contract AaveV3DebtFirstFixture is Test {
         forkEnabled = true;
         assertTrue(ROUTER.settlementAuthentication().isSolver(SOLVER));
         if (borrower == address(0)) borrower = makeAddr("debt-first V3 borrower");
-        handler = new AavePositionProtectionHandler();
+        handler = new AavePositionProtection();
         protector = new AaveV3PositionProtector(handler, REGISTRY, POOL, ROUTER, borrower, PROVIDERS);
         aWeth = IERC20(POOL.getReserveAToken(address(WETH)));
         variableUsdc = IERC20(POOL.getReserveVariableDebtToken(address(USDC)));
@@ -177,7 +178,15 @@ abstract contract AaveV3DebtFirstFixture is Test {
             '"}},"version":"1.15.0"}'
         );
         bytes memory quote = abi.encode(
-            AavePositionProtectionHandler.Quote(sellLimit, buy, suffix, uint32(block.timestamp + 300), PRINCIPAL)
+            AavePositionProtection.Quote(
+                CowToken(address(WETH)),
+                CowToken(address(USDC)),
+                sellLimit,
+                buy,
+                suffix,
+                uint32(block.timestamp + 300),
+                PRINCIPAL
+            )
         );
         (fill.order, fill.signature) =
             REGISTRY.getTradeableOrderWithSignature(address(protector), _params(), quote, new bytes32[](0));
