@@ -53,8 +53,8 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         uint64 triggerHF,
         uint64 targetHF,
         uint16 maxOraclePriceDiscountBps
-    ) external returns (bytes32 id) {
-        return _enableProtection(
+    ) external {
+        _enableProtection(
             spoke, collateralId, debtId, triggerHF, targetHF, maxOraclePriceDiscountBps, type(uint256).max, 0
         );
     }
@@ -69,10 +69,8 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         uint16 maxOraclePriceDiscountBps,
         uint192 cap,
         uint32 expiry
-    ) external returns (bytes32 id) {
-        return _enableProtection(
-            spoke, collateralId, debtId, triggerHF, targetHF, maxOraclePriceDiscountBps, cap, expiry
-        );
+    ) external {
+        _enableProtection(spoke, collateralId, debtId, triggerHF, targetHF, maxOraclePriceDiscountBps, cap, expiry);
     }
 
     function _enableProtection(
@@ -84,7 +82,7 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         uint16 maxOraclePriceDiscountBps,
         uint256 cap,
         uint32 expiry
-    ) private returns (bytes32) {
+    ) private {
         IERC20 collateral = IERC20(_reserve(spoke, collateralId).underlying);
         IERC20 debt = IERC20(_reserve(spoke, debtId).underlying);
         require(
@@ -97,7 +95,7 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         uint256 allowance = _withdrawAllowance(address(spoke));
         if (cap == type(uint256).max) cap = allowance > type(uint192).max ? type(uint192).max : allowance;
         require(cap <= allowance, InsufficientCollateralAllowance());
-        return _registerProtection(
+        _registerProtection(
             PositionProtectionConfig(address(spoke), collateral, triggerHF, debt, targetHF, maxOraclePriceDiscountBps),
             uint192(cap),
             expiry
@@ -105,8 +103,8 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
     }
 
     /// @notice Legacy pair-only planners may quote only positions they understand.
-    function quoteInputs(bytes32 setupId) public view override returns (PositionQuoteData memory inputs) {
-        inputs = super.quoteInputs(setupId);
+    function quoteInputs() public view override returns (PositionQuoteData memory inputs) {
+        inputs = super.quoteInputs();
         if (inputs.canQuote) {
             ISpoke.UserAccountData memory account = ISpoke(inputs.config.market).getUserAccountData(borrower);
             inputs.canQuote = account.activeCollateralCount == 1 && account.borrowCount == 1;
@@ -115,7 +113,7 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
 
     /// @notice Quote the chosen pair with the remaining portfolio expressed in eight-decimal oracle value.
     /// @dev Every enabled collateral refreshes to its latest config on withdrawal. Round collateral down and debt up.
-    function quoteInputsV4(bytes32 setupId)
+    function quoteInputsV4()
         external
         view
         returns (
@@ -128,20 +126,13 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
             uint256 collateralLiquidity
         )
     {
-        inputs = super.quoteInputs(setupId);
+        inputs = super.quoteInputs();
         if (!inputs.active) return (inputs, 0, 0, false, borrower, 0, 0);
         ISpoke spoke = ISpoke(inputs.config.market);
         if (!inputs.canQuote) {
-            return
-                (
-                    inputs,
-                    0,
-                    0,
-                    spoke.getUserAccountData(borrower).healthFactor <= inputs.config.triggerHF,
-                    borrower,
-                    0,
-                    0
-                );
+            return (
+                inputs, 0, 0, spoke.getUserAccountData(borrower).healthFactor <= inputs.config.triggerHF, borrower, 0, 0
+            );
         }
         AavePositionProtection.PortfolioValues memory values = AavePositionProtection(address(handler))
             .otherPositionValues(spoke, borrower, collateralReserveId, debtReserveId, inputs.allowance);
@@ -182,9 +173,11 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         // The current HF uses the position's saved factor. Withdrawal refreshes it to the latest one.
         uint32 saved = supply.dynamicConfigKey;
         if (
-            (saved == latest
-                        ? p.collateralFactorBps
-                        : spoke.getDynamicReserveConfig(collateralReserveId, saved).collateralFactor) == 0
+            (
+                saved == latest
+                    ? p.collateralFactorBps
+                    : spoke.getDynamicReserveConfig(collateralReserveId, saved).collateralFactor
+            ) == 0
         ) {
             return p;
         }
@@ -207,9 +200,8 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
     }
 
     function _managerEnabled(ISpoke spoke, address manager) private view returns (bool) {
-        return
-            spoke.isPositionManager(borrower, manager)
-                && IPositionManagerBase(manager).isSpokeRegistered(address(spoke));
+        return spoke.isPositionManager(borrower, manager)
+            && IPositionManagerBase(manager).isSpokeRegistered(address(spoke));
     }
 
     function _reserve(ISpoke spoke, uint256 id) private view returns (ISpoke.Reserve memory) {

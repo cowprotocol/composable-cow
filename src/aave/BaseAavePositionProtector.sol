@@ -29,6 +29,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         Borrowing, // Waiting for Aave to send the loan.
         Settling, // The router is settling the order.
         Repaying // The swap is done and Aave can collect repayment.
+
     }
 
     /// @notice Terms authenticated against the registered conditional order before borrowing.
@@ -69,7 +70,6 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     address private immutable vaultRelayer;
 
     PositionProtectionConfig private config;
-    uint256 private setupNumber;
     uint192 private collateralCap;
     uint32 private ruleExpiry;
 
@@ -100,42 +100,38 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         vaultRelayer = vaultRelayer_;
     }
 
-    /// @notice Saves one active setup and registers its order under a fresh setup number.
-    function _registerProtection(PositionProtectionConfig memory settings, uint192 cap, uint32 expiry)
-        internal
-        returns (bytes32 id)
-    {
+    /// @notice Saves the current settings and enables this Protector's standing order.
+    function _registerProtection(PositionProtectionConfig memory settings, uint192 cap, uint32 expiry) internal {
         require(msg.sender == borrower, BorrowerOnly());
         require(phase == LoanPhase.Idle, InvalidRule());
         if (config.market != address(0)) {
             require(ruleExpiry != 0 && block.timestamp >= ruleExpiry, InvalidRule());
             _clearProtection();
         }
-        require(settings.triggerHF > MIN_HEALTH_FACTOR && settings.targetHF > settings.triggerHF, InvalidRule());
-        require(settings.maxOraclePriceDiscountBps < ConditionalOrdersUtilsLib.MAX_BPS, InvalidRule());
-
-        require(cap != 0 && (expiry == 0 || block.timestamp < expiry), InvalidRule());
+        require(
+            settings.triggerHF > MIN_HEALTH_FACTOR && settings.targetHF > settings.triggerHF
+                && settings.maxOraclePriceDiscountBps < ConditionalOrdersUtilsLib.MAX_BPS && cap != 0
+                && (expiry == 0 || block.timestamp < expiry),
+            InvalidRule()
+        );
         collateralCap = cap;
         ruleExpiry = expiry;
         config = settings;
         require(_position(config, false).debt != 0, UnsupportedPosition());
 
-        // Never reuse an order identity when the borrower enables protection again.
-        id = bytes32(++setupNumber);
-        composableCoW.create(_orderParams(id), true);
+        composableCoW.create(_orderParams(), true);
     }
 
     /// @inheritdoc IAavePositionProtector
     function cancel() external override {
         require(msg.sender == borrower, BorrowerOnly());
-        require(phase == LoanPhase.Idle, InvalidRule());
-        require(config.market != address(0), InvalidRule());
+        require(phase == LoanPhase.Idle && config.market != address(0), InvalidRule());
         _clearProtection();
     }
 
     /// @inheritdoc IAavePositionProtector
-    function quoteInputs(bytes32 setupId) public view virtual override returns (PositionQuoteData memory inputs) {
-        if (!_isActiveSetup(setupId)) return inputs;
+    function quoteInputs() public view virtual override returns (PositionQuoteData memory inputs) {
+        if (!_isActive()) return inputs;
 
         inputs.active = true;
         inputs.config = config;
@@ -157,8 +153,8 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     }
 
     /// @notice Whether this rule still needs protection, even when a permission prevents quoting.
-    function protectionTriggered(bytes32 setupId) external view returns (bool) {
-        return _isActiveSetup(setupId) && _healthFactor(config) <= config.triggerHF;
+    function protectionTriggered() external view returns (bool) {
+        return _isActive() && _healthFactor(config) <= config.triggerHF;
     }
 
     /// @notice Allows settlement to verify only the order authorized for the active loan.
@@ -177,7 +173,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         require(
             msg.sender == address(router) && lender == address(flashLender) && phase == LoanPhase.Idle, InvalidLoan()
         );
-        require(_isActiveSetup(bytes32(setupNumber)), InvalidRule());
+        require(_isActive(), InvalidRule());
         require(token == address(config.debtToken) && amount != 0, InvalidLoan());
         uint256 debtBefore = _debtBalance(config);
         require(amount <= debtBefore, InvalidLoan());
@@ -201,7 +197,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         uint256 finalHF = _healthFactor(config);
         require(finalHF >= config.targetHF, TargetHealthFactorMissed(finalHF));
         _clearProtection();
-        emit ProtectionUsed(bytes32(setupNumber), collateralSpent, finalHF);
+        emit ProtectionUsed(collateralSpent, finalHF);
         collateralSpent = 0;
         phase = LoanPhase.Idle;
     }
@@ -214,9 +210,14 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         (GPv2Order.Data memory order, bytes memory uid, uint256 principal) =
             AavePositionProtection(address(handler)).orderFromCallback(callbackData);
         require(principal == amount && settlement.filledAmount(uid) == 0, InvalidLoan());
-        require(address(order.sellToken) == address(config.collateralToken), InvalidRule());
-        require(address(order.buyToken) == address(config.debtToken), InvalidRule());
-        require(order.validTo > block.timestamp && (ruleExpiry == 0 || order.validTo <= ruleExpiry), InvalidRule());
+        require(
+            address(order.sellToken) == address(config.collateralToken)
+                && address(order.buyToken) == address(config.debtToken),
+            InvalidRule()
+        );
+        require(
+            order.validTo > block.timestamp && (ruleExpiry == 0 || order.validTo <= ruleExpiry), InvalidOrderExpiry()
+        );
         _requireEligible(order.sellAmount);
         return OrderTerms(order.sellAmount, order.buyAmount, uid);
     }
@@ -227,9 +228,11 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         override
         returns (bool accepted)
     {
-        require(msg.sender == address(flashLender) && initiator == address(this), InvalidLoan());
-        require(phase == LoanPhase.Borrowing && asset == address(config.debtToken), InvalidLoan());
-        require(pendingCallback == keccak256(abi.encode(amount, keccak256(data))), InvalidLoan());
+        require(
+            msg.sender == address(flashLender) && initiator == address(this) && phase == LoanPhase.Borrowing
+                && asset == address(config.debtToken) && pendingCallback == keccak256(abi.encode(amount, keccak256(data))),
+            InvalidLoan()
+        );
         pendingCallback = 0;
         (OrderTerms memory terms, bytes memory callbackData, uint256 originalFunds) =
             abi.decode(data, (OrderTerms, bytes, uint256));
@@ -319,21 +322,19 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         require(sellLimit <= position.collateralBalance, UnsupportedPosition());
     }
 
-    function _isActiveSetup(bytes32 id) private view returns (bool) {
-        return
-            config.market != address(0) && bytes32(setupNumber) == id
-                && (ruleExpiry == 0 || block.timestamp < ruleExpiry);
+    function _isActive() private view returns (bool) {
+        return config.market != address(0) && (ruleExpiry == 0 || block.timestamp < ruleExpiry);
     }
 
-    function _orderParams(bytes32 id) private view returns (IConditionalOrder.ConditionalOrderParams memory) {
-        return IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), abi.encode(id));
+    function _orderParams() private view returns (IConditionalOrder.ConditionalOrderParams memory) {
+        return IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), "");
     }
 
     function _clearProtection() private {
         delete config;
         delete collateralCap;
         delete ruleExpiry;
-        composableCoW.remove(composableCoW.hash(_orderParams(bytes32(setupNumber))));
+        composableCoW.remove(composableCoW.hash(_orderParams()));
     }
 
     /// @notice Restores unused collateral and returns the amount delivered directly to the borrower's wallet.

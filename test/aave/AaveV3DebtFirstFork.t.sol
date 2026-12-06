@@ -62,7 +62,6 @@ abstract contract AaveV3DebtFirstFixture is Test {
     IERC20 internal aWeth;
     IERC20 internal variableUsdc;
     address internal borrower;
-    bytes32 internal ruleId;
     uint256 internal buy;
     uint256 internal fairSell;
     uint256 internal sellLimit;
@@ -128,7 +127,7 @@ abstract contract AaveV3DebtFirstFixture is Test {
         uint256 debtBefore = variableUsdc.balanceOf(borrower);
         uint256 allowanceBefore = aWeth.allowance(borrower, address(protector));
         uint256 spent = fairSell * 98 / 100;
-        assertTrue(protector.quoteInputs(ruleId).canQuote);
+        assertTrue(protector.quoteInputs().canQuote);
         _assertNoResidue();
         assertEq(SETTLEMENT.filledAmount(fill.uid), 0);
 
@@ -155,14 +154,14 @@ abstract contract AaveV3DebtFirstFixture is Test {
     }
 
     function _params() internal view returns (IConditionalOrder.ConditionalOrderParams memory) {
-        return IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), abi.encode(ruleId));
+        return IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), "");
     }
 
     function _preview(uint64 target) internal returns (Fill memory fill) {
         IAavePositionProtector.PositionProtectionConfig memory settings =
             IAavePositionProtector.PositionProtectionConfig(address(POOL), WETH, trigger, USDC, target, 200);
         vm.prank(borrower);
-        ruleId = protector.registerProtection(settings, cap, uint32(block.timestamp + ruleLifetime));
+        protector.registerProtection(settings, cap, uint32(block.timestamp + ruleLifetime));
         string memory adapter = Strings.toHexString(address(protector));
         string memory suffix = string.concat(
             '},"flashloan":{"liquidityProvider":"',

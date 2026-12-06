@@ -117,7 +117,6 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
     address private immutable borrower = makeAddr("borrower");
     PoolFixture private immutable market = PoolFixture(address(this));
     IPoolAddressesProviderRegistry private immutable providers = IPoolAddressesProviderRegistry(address(this));
-    bytes32 private ruleId;
     ComposableCoW private registry;
     FlashLoanRouter private router;
     AaveV3PositionProtector private protector;
@@ -139,22 +138,22 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         orderExpiry = uint32(block.timestamp + 5 minutes);
         _open(market, protector);
         _mockMarket(market);
-        ruleId = _register(market, protector, TARGET);
+        _register(market, protector, TARGET);
     }
 
     function test_onlyBorrowerCanEnableOrCancel() external {
-        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs(ruleId).config;
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
         vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
         protector.cancel();
         vm.prank(borrower);
         protector.cancel();
         vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
         protector.registerProtection(config);
-        assertFalse(protector.quoteInputs(ruleId).active);
+        assertFalse(protector.quoteInputs().active);
     }
 
     function test_enableRejectsNoncanonicalPool() external {
-        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs(ruleId).config;
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
         vm.prank(borrower);
         protector.cancel();
         _mockMarketCall(address(this), IPoolAddressesProvider.getPool.selector, uint160(address(1)));
@@ -164,18 +163,18 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
     }
 
     function test_explicitCapStillAppliesAfterIncreasingATokenAllowance() external {
-        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs(ruleId).config;
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
         vm.startPrank(borrower);
         protector.cancel();
-        ruleId = protector.registerProtection(config, uint192(WETH_SALE), orderExpiry);
+        protector.registerProtection(config, uint192(WETH_SALE), orderExpiry);
         aWeth.approve(address(protector), type(uint256).max);
         vm.stopPrank();
 
-        assertEq(protector.quoteInputs(ruleId).allowance, WETH_SALE);
-        assertEq(protector.quoteInputs(ruleId).expiry, orderExpiry);
+        assertEq(protector.quoteInputs().allowance, WETH_SALE);
+        assertEq(protector.quoteInputs().expiry, orderExpiry);
         aWeth.roundTransfersUp();
         _assertFailedFill(
-            _quote(protector, ruleId, PROCEEDS),
+            _quote(protector, PROCEEDS),
             PROCEEDS,
             abi.encodeWithSelector(IAavePositionProtector.CollateralCapExceeded.selector)
         );
@@ -190,7 +189,7 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
     }
 
     function _assertUnapprovedPair(IERC20 sellToken, IERC20 buyToken) private {
-        Trade memory trade = _quote(protector, ruleId, PROCEEDS);
+        Trade memory trade = _quote(protector, PROCEEDS);
         (, ComposableCoW.PayloadStruct memory payload) =
             abi.decode(trade.signature, (GPv2Order.Data, ComposableCoW.PayloadStruct));
         AavePositionProtection.Quote memory quote = abi.decode(payload.offchainInput, (AavePositionProtection.Quote));
@@ -205,7 +204,7 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
     }
 
     function test_fill_RequiresSingleCollateralSingleDebtAndNoEMode() external {
-        Trade memory trade = _quote(protector, ruleId, PROCEEDS);
+        Trade memory trade = _quote(protector, PROCEEDS);
         _mockMarketCall(address(market), IPool.getUserEMode.selector, 1);
         _assertUnsupportedPosition(trade);
 
@@ -218,7 +217,7 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
     }
 
     function _assertUnsupportedPosition(Trade memory trade) private {
-        assertFalse(protector.quoteInputs(ruleId).canQuote);
+        assertFalse(protector.quoteInputs().canQuote);
         vm.expectRevert();
         _fill(trade, PROCEEDS);
         _assertRolledBack(trade);
@@ -226,7 +225,7 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
 
     function test_quoteInputs_WaitForQuoteAndUsableReserves() external {
         vm.expectRevert(abi.encodeWithSelector(IConditionalOrder.PollTryNextBlock.selector, "repayment quote required"));
-        _quote(protector, ruleId, 0);
+        _quote(protector, 0);
         _assertUnavailable(true, false, false, true);
         _assertUnavailable(true, true, true, true);
         _mockReserve(market, true, true, false, true);
@@ -236,16 +235,16 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         _mockReserve(market, false, true, false, true);
 
         _mockMarketCall(address(market), IPool.getReserveNormalizedIncome.selector, 1.5e27);
-        IAavePositionProtector.PositionQuoteData memory ready = protector.quoteInputs(ruleId);
+        IAavePositionProtector.PositionQuoteData memory ready = protector.quoteInputs();
         assertTrue(ready.canQuote);
         assertEq(ready.flashLender, address(this));
         assertEq(ready.collateralDebitBuffer, 2);
     }
 
     function test_fill_RepaysAtTriggerAndUsesRuleOnce() external {
-        Trade memory trade = _quote(protector, ruleId, PROCEEDS);
+        Trade memory trade = _quote(protector, PROCEEDS);
         assertEq(getUserAccountData(borrower)[5], TRIGGER);
-        assertEq(protector.quoteInputs(ruleId).collateralFactorBps, LIQUIDATION_THRESHOLD);
+        assertEq(protector.quoteInputs().collateralFactorBps, LIQUIDATION_THRESHOLD);
 
         _fill(trade, PROCEEDS);
         assertEq(trade.order.kind, GPv2Order.KIND_BUY);
@@ -255,7 +254,7 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         assertEq(aWeth.balanceOf(borrower), COLLATERAL - WETH_SALE);
         assertEq(aWeth.allowance(borrower, address(protector)), APPROVAL - WETH_SALE);
         assertGe(getUserAccountData(borrower)[5], TARGET);
-        assertFalse(protector.quoteInputs(ruleId).active);
+        assertFalse(protector.quoteInputs().active);
         assertEq(weth.allowance(address(protector), address(this)), 0);
         assertEq(usdc.allowance(address(protector), address(this)), 0);
         assertEq(weth.allowance(address(protector), relayer), 0);
@@ -267,7 +266,8 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         address second = makeAddr("second borrower");
         AaveV3PositionProtector secondProtector = _deploy(second);
         _open(market, secondProtector);
-        Trade memory secondTrade = _quote(secondProtector, _register(market, secondProtector, TARGET), PROCEEDS);
+        _register(market, secondProtector, TARGET);
+        Trade memory secondTrade = _quote(secondProtector, PROCEEDS);
         _fill(secondTrade, PROCEEDS);
         assertEq(debt.balanceOf(borrower), DEBT);
         assertEq(debt.balanceOf(second), DEBT - USDC_LOAN);
@@ -281,13 +281,13 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
 
         vm.prank(borrower);
         protector.cancel();
-        bytes32 nextRule = _register(nextMarket, protector, TARGET);
-        IAavePositionProtector.PositionQuoteData memory quote = protector.quoteInputs(nextRule);
+        _register(nextMarket, protector, TARGET);
+        IAavePositionProtector.PositionQuoteData memory quote = protector.quoteInputs();
         assertTrue(quote.canQuote);
         assertEq(quote.config.market, address(nextMarket));
         assertEq(quote.flashLender, address(this));
 
-        _fill(_quote(protector, nextRule, PROCEEDS), PROCEEDS);
+        _fill(_quote(protector, PROCEEDS), PROCEEDS);
         assertEq(debt.balanceOf(borrower), DEBT);
         assertEq(nextMarket.debt().balanceOf(borrower), DEBT - USDC_LOAN);
     }
@@ -298,11 +298,11 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         usdc.mint(address(protector), 3e6);
         aWeth.mint(address(protector), 2 ether);
 
-        assertEq(protector.quoteInputs(ruleId).flashLoanFeeBps, PREMIUM_BPS);
+        assertEq(protector.quoteInputs().flashLoanFeeBps, PREMIUM_BPS);
         uint256 repayment = USDC_LOAN + PercentageMath.percentMulCeil(USDC_LOAN, PREMIUM_BPS);
         uint256 buyAmount = repayment + 1e6;
         // Twice the signed limit price buys the debt tokens with half the WETH.
-        _fill(_quote(protector, ruleId, buyAmount), 2 * buyAmount);
+        _fill(_quote(protector, buyAmount), 2 * buyAmount);
         assertEq(aWeth.balanceOf(borrower), COLLATERAL - WETH_SALE / 2);
         assertEq(debt.balanceOf(borrower), DEBT - USDC_LOAN);
         assertEq(usdc.balanceOf(borrower), buyAmount - repayment);
@@ -317,18 +317,18 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         FLASHLOAN_PREMIUM_TOTAL = PREMIUM_BPS;
         aWeth.roundTransfersUp();
         uint256 floor = 48_500_001;
-        Trade memory trade = _quote(protector, ruleId, floor - 1, 48e6);
+        Trade memory trade = _quote(protector, floor - 1, 48e6);
         vm.expectRevert(abi.encodeWithSelector(IAavePositionProtector.PriceBelowOracleFloor.selector, floor - 1, floor));
         _fill(trade, floor - 1, 48e6);
         _assertRolledBack(trade);
-        _fill(_quote(protector, ruleId, floor, 48e6), floor, 48e6);
+        _fill(_quote(protector, floor, 48e6), floor, 48e6);
     }
 
     function test_fill_ReturnsUnusedWethToBorrowerWhenSupplyCapBlocksRefund() external {
         supplyCapReached = true;
         // 47 USDC clears the 24.25 USDC floor on the actual sale. The gross withdrawal's floor is 48.5 USDC.
         uint256 buyAmount = 47e6;
-        Trade memory trade = _quote(protector, ruleId, buyAmount, buyAmount);
+        Trade memory trade = _quote(protector, buyAmount, buyAmount);
         _fill(trade, 2 * buyAmount, buyAmount);
         assertEq(settlement.filledAmount(_uid(trade.order)), buyAmount);
         assertEq(debt.balanceOf(borrower), DEBT - buyAmount);
@@ -339,13 +339,13 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
     }
 
     function test_fill_ActualPremiumExceedsSignedBuyAmount() external {
-        Trade memory trade = _quote(protector, ruleId, USDC_LOAN);
+        Trade memory trade = _quote(protector, USDC_LOAN);
         FLASHLOAN_PREMIUM_TOTAL = PREMIUM_BPS;
         _assertFailedFill(trade, USDC_LOAN, abi.encodeWithSelector(IAavePositionProtector.InvalidLoan.selector));
     }
 
     function test_fill_RevertsWithoutFlashLoanContext() external {
-        Trade memory trade = _quote(protector, ruleId, PROCEEDS);
+        Trade memory trade = _quote(protector, PROCEEDS);
         bytes memory data = _settlementCall(trade, PROCEEDS);
         vm.prank(solver.addr);
         (bool ok, bytes memory reason) = address(settlement).call(data);
@@ -354,45 +354,48 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         _assertRolledBack(trade);
     }
 
-    function test_cancel_InvalidatesSavedOrder() external {
-        Trade memory trade = _quote(protector, ruleId, PROCEEDS);
+    function test_savedOrderCanFillOnceAfterProtectionIsEnabledAgain() external {
+        Trade memory trade = _quote(protector, PROCEEDS);
         vm.prank(borrower);
         protector.cancel();
-        assertFalse(protector.quoteInputs(ruleId).active);
+        assertFalse(protector.quoteInputs().active);
 
-        bytes32 next = _register(market, protector, TARGET);
-        assertTrue(protector.quoteInputs(next).canQuote);
-        vm.expectRevert();
+        vm.expectRevert(IAavePositionProtector.InvalidRule.selector);
         _fill(trade, PROCEEDS);
-        assertEq(debt.balanceOf(borrower), DEBT);
+        _register(market, protector, TARGET);
+        _fill(trade, PROCEEDS);
+        assertEq(debt.balanceOf(borrower), DEBT - USDC_LOAN);
+        _register(market, protector, TARGET);
+        vm.expectRevert(IAavePositionProtector.InvalidLoan.selector);
+        _fill(trade, PROCEEDS);
     }
 
     function test_expiry_InvalidatesOnlyTheOrder() external {
-        Trade memory trade = _quote(protector, ruleId, PROCEEDS);
+        Trade memory trade = _quote(protector, PROCEEDS);
         vm.warp(orderExpiry + 1);
-        assertTrue(protector.quoteInputs(ruleId).active);
+        assertTrue(protector.quoteInputs().active);
         vm.expectRevert();
         _fill(trade, PROCEEDS);
         _assertRolledBack(trade);
 
         orderExpiry = uint32(block.timestamp + 5 minutes);
-        _fill(_quote(protector, ruleId, PROCEEDS), PROCEEDS);
-        assertFalse(protector.quoteInputs(ruleId).active);
+        _fill(_quote(protector, PROCEEDS), PROCEEDS);
+        assertFalse(protector.quoteInputs().active);
     }
 
     function test_fill_RevertsRevokedAllowance() external {
-        Trade memory trade = _quote(protector, ruleId, PROCEEDS);
+        Trade memory trade = _quote(protector, PROCEEDS);
         vm.prank(borrower);
         aWeth.approve(address(protector), 0);
-        assertTrue(protector.quoteInputs(ruleId).active);
-        assertFalse(protector.quoteInputs(ruleId).canQuote);
+        assertTrue(protector.quoteInputs().active);
+        assertFalse(protector.quoteInputs().canQuote);
         _assertFailedFill(
             trade, PROCEEDS, abi.encodeWithSelector(IAavePositionProtector.InsufficientCollateralAllowance.selector)
         );
     }
 
     function testFuzz_fill_RollsBackCollateralAboveAllowance(bool roundUp) external {
-        Trade memory trade = _quote(protector, ruleId, PROCEEDS);
+        Trade memory trade = _quote(protector, PROCEEDS);
         vm.prank(borrower);
         aWeth.approve(address(protector), roundUp ? WETH_SALE : WETH_SALE - 1);
         if (roundUp) aWeth.roundTransfersUp();
@@ -409,10 +412,10 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         } else {
             vm.prank(borrower);
             protector.cancel();
-            ruleId = _register(market, protector, 1.4e18);
+            _register(market, protector, 1.4e18);
             reason = abi.encodeWithSelector(IAavePositionProtector.TargetHealthFactorMissed.selector, 1.32e18);
         }
-        _assertFailedFill(_quote(protector, ruleId, PROCEEDS), PROCEEDS, reason);
+        _assertFailedFill(_quote(protector, PROCEEDS), PROCEEDS, reason);
     }
 
     function _deploy(address owner) private returns (AaveV3PositionProtector) {
@@ -475,35 +478,27 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
 
     function _assertUnavailable(bool collateral, bool active, bool paused, bool flashEnabled) private {
         _mockReserve(market, collateral, active, paused, flashEnabled);
-        assertFalse(protector.quoteInputs(ruleId).canQuote);
+        assertFalse(protector.quoteInputs().canQuote);
     }
 
-    function _register(PoolFixture pool, AaveV3PositionProtector ownerProtector, uint64 target)
-        private
-        returns (bytes32)
-    {
-        IAavePositionProtector.PositionProtectionConfig memory config =
-            IAavePositionProtector.PositionProtectionConfig({
-                market: address(pool),
-                collateralToken: weth,
-                triggerHF: TRIGGER,
-                debtToken: usdc,
-                targetHF: target,
-                maxOraclePriceDiscountBps: 300
-            });
+    function _register(PoolFixture pool, AaveV3PositionProtector ownerProtector, uint64 target) private {
+        IAavePositionProtector.PositionProtectionConfig memory config = IAavePositionProtector.PositionProtectionConfig({
+            market: address(pool),
+            collateralToken: weth,
+            triggerHF: TRIGGER,
+            debtToken: usdc,
+            targetHF: target,
+            maxOraclePriceDiscountBps: 300
+        });
         vm.prank(ownerProtector.borrower());
-        return ownerProtector.registerProtection(config);
+        ownerProtector.registerProtection(config);
     }
 
-    function _quote(AaveV3PositionProtector owner, bytes32 id, uint256 proceeds)
-        private
-        view
-        returns (Trade memory trade)
-    {
-        return _quote(owner, id, proceeds, USDC_LOAN);
+    function _quote(AaveV3PositionProtector owner, uint256 proceeds) private view returns (Trade memory trade) {
+        return _quote(owner, proceeds, USDC_LOAN);
     }
 
-    function _quote(AaveV3PositionProtector owner, bytes32 id, uint256 proceeds, uint256 principal)
+    function _quote(AaveV3PositionProtector owner, uint256 proceeds, uint256 principal)
         private
         view
         returns (Trade memory trade)
@@ -522,7 +517,7 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
                 )
             );
         IConditionalOrder.ConditionalOrderParams memory params =
-            IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), abi.encode(id));
+            IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), "");
         (trade.order, trade.signature) =
             registry.getTradeableOrderWithSignature(address(owner), params, data, new bytes32[](0));
     }
@@ -573,7 +568,7 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         assertEq(settlement.filledAmount(_uid(trade.order)), 0);
         assertEq(debt.balanceOf(borrower), DEBT);
         assertEq(aWeth.balanceOf(borrower), COLLATERAL);
-        assertTrue(protector.quoteInputs(ruleId).active);
+        assertTrue(protector.quoteInputs().active);
     }
 
     function _assertFailedFill(Trade memory trade, uint256 proceeds, bytes memory reason) private {

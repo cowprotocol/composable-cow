@@ -44,22 +44,16 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     }
 
     /// @notice Protects the position up to its current aToken allowance until cancelled or filled.
-    function registerProtection(PositionProtectionConfig calldata config) external returns (bytes32 id) {
-        return _enableProtection(config, type(uint256).max, 0);
+    function registerProtection(PositionProtectionConfig calldata config) external {
+        _enableProtection(config, type(uint256).max, 0);
     }
 
     /// @notice Enables protection with a fixed collateral cap and optional expiry (zero means no expiry).
-    function registerProtection(PositionProtectionConfig calldata config, uint192 cap, uint32 expiry)
-        external
-        returns (bytes32 id)
-    {
-        return _enableProtection(config, cap, expiry);
+    function registerProtection(PositionProtectionConfig calldata config, uint192 cap, uint32 expiry) external {
+        _enableProtection(config, cap, expiry);
     }
 
-    function _enableProtection(PositionProtectionConfig calldata config, uint256 cap, uint32 expiry)
-        private
-        returns (bytes32)
-    {
+    function _enableProtection(PositionProtectionConfig calldata config, uint256 cap, uint32 expiry) private {
         require(msg.sender == borrower, BorrowerOnly());
         require(_canonicalPool(config.market), UnsupportedPosition());
         address aToken = IPool(config.market).getReserveAToken(address(config.collateralToken));
@@ -67,7 +61,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         uint256 allowance = IERC20(aToken).allowance(borrower, address(this));
         if (cap == type(uint256).max) cap = Math.min(allowance, type(uint192).max);
         require(cap <= allowance, InsufficientCollateralAllowance());
-        return _registerProtection(config, uint192(cap), expiry);
+        _registerProtection(config, uint192(cap), expiry);
     }
 
     function _canonicalPool(address market) private view returns (bool) {
