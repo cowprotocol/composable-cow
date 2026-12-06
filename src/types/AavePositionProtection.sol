@@ -30,13 +30,10 @@ contract AavePositionProtection is BaseConditionalOrder {
         if (offchainInput.length == 0) revert IConditionalOrder.PollTryNextBlock("repayment quote required");
 
         Quote memory quote = abi.decode(offchainInput, (Quote));
-        // The trade must buy some of the debt token.
-        require(quote.buyAmount != 0, IConditionalOrder.OrderNotValid("invalid repayment quote"));
-
         require(
             address(quote.sellToken) != address(0) && address(quote.buyToken) != address(0)
-                && quote.sellToken != quote.buyToken && quote.sellAmount != 0,
-            IConditionalOrder.OrderNotValid("invalid collateral sale")
+                && quote.sellToken != quote.buyToken && quote.sellAmount != 0 && quote.buyAmount != 0,
+            IConditionalOrder.OrderNotValid("invalid repayment quote")
         );
 
         return GPv2Order.Data({
