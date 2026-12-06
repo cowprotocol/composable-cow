@@ -69,6 +69,7 @@ contract AaveV4DebtFirstForkTest is Test {
         uint256 spent;
     }
 
+    bytes private preSettlementCall;
     bool private forkEnabled;
     address private borrower;
     AavePositionProtection private handler;
@@ -135,6 +136,22 @@ contract AaveV4DebtFirstForkTest is Test {
         _run(saved, PRINCIPAL, 0.034 ether, true);
         assertEq(SETTLEMENT.filledAmount(saved.uid), 0);
         assertTrue(protector.quoteInputs().active);
+    }
+
+    function test_onlyTheAuthorizedOrderRemainsEligibleDuringSettlement() external onFork {
+        _enable(1.5 ether, 200);
+        Fill memory fill = _preview();
+        preSettlementCall = abi.encodeCall(this.checkEligibilityDuringSettlement, (fill.order));
+        _run(fill, PRINCIPAL, 0.034 ether, true);
+        assertEq(SETTLEMENT.filledAmount(fill.uid), BUY);
+    }
+
+    function checkEligibilityDuringSettlement(GPv2Order.Data memory order) external view {
+        require(msg.sender == address(SETTLEMENT));
+        require(SPOKE.getUserAccountData(borrower).healthFactor > 1.1 ether, "repayment must clear the trigger");
+        require(protector.isOrderEligible(order), "authorized order");
+        ++order.validTo;
+        require(!protector.isOrderEligible(order), "different order");
     }
 
     function test_FullBuyWithPriceImprovement() external onFork {
@@ -625,6 +642,10 @@ contract AaveV4DebtFirstForkTest is Test {
             });
         }
         GPv2Interaction.Data[][3] memory interactions;
+        if (preSettlementCall.length != 0) {
+            interactions[0] = new GPv2Interaction.Data[](1);
+            interactions[0][0] = GPv2Interaction.Data(address(this), 0, preSettlementCall);
+        }
         bytes memory settlement = abi.encodeCall(GPv2Settlement.settle, (tokens, prices, trades, interactions));
         Loan.Data[] memory loans = new Loan.Data[](1);
         loans[0] = Loan.Data(principal, IBorrower(address(protector)), address(LENDER), LoanToken(address(USDC)));

@@ -15,11 +15,11 @@ import {ComposableCoW} from "../ComposableCoW.sol";
 import {ERC1271Forwarder} from "../ERC1271Forwarder.sol";
 import {IConditionalOrder} from "../interfaces/IConditionalOrder.sol";
 import {ConditionalOrdersUtilsLib} from "../types/ConditionalOrdersUtilsLib.sol";
-import {AavePositionProtection} from "../types/AavePositionProtection.sol";
+import {AavePositionProtection, IAaveProtectionTrigger} from "../types/AavePositionProtection.sol";
 import {IAavePositionProtector} from "./interfaces/IAavePositionProtector.sol";
 
 /// @notice Shares Aave protection rule and settlement logic across markets.
-abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionProtector {
+abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionProtector, IAaveProtectionTrigger {
     using SafeERC20 for IERC20;
     using ReserveConfiguration for DataTypes.ReserveConfigurationMap;
 
@@ -54,6 +54,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     LoanPhase private transient phase;
     bytes32 private transient pendingCallback;
     bytes32 private transient activeOrderDigest;
+    bytes32 private immutable orderDomainSeparator;
     uint256 private transient collateralSpent;
 
     /// @notice The account whose debt this protector repays.
@@ -90,7 +91,8 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         require(address(settlement_).code.length != 0, InvalidDeployment());
         address vaultRelayer_ = address(settlement_.vaultRelayer());
         require(vaultRelayer_.code.length != 0, InvalidDeployment());
-        require(registry.domainSeparator() == settlement_.domainSeparator(), InvalidDeployment());
+        orderDomainSeparator = registry.domainSeparator();
+        require(orderDomainSeparator == settlement_.domainSeparator(), InvalidDeployment());
 
         handler = handler_;
         borrower = borrower_;
@@ -155,6 +157,17 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     /// @notice Whether this rule still needs protection, even when a permission prevents quoting.
     function protectionTriggered() external view returns (bool) {
         return _isActive() && _healthFactor(config) <= config.triggerHF;
+    }
+
+    /// @inheritdoc IAaveProtectionTrigger
+    function isOrderEligible(GPv2Order.Data calldata order) external view override returns (bool) {
+        // Repayment can raise HF before CoW verifies the order. The loan already authorized this digest.
+        if (phase == LoanPhase.Settling) {
+            return activeOrderDigest == GPv2Order.hash(order, orderDomainSeparator);
+        }
+        if (!_isActive()) return false;
+        uint256 hf = _healthFactor(config);
+        return _withinTrigger(hf, config.triggerHF);
     }
 
     /// @notice Allows settlement to verify only the order authorized for the active loan.
@@ -299,13 +312,17 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
     // Rule checks and registration
 
+    function _withinTrigger(uint256 hf, uint64 triggerHF) private pure returns (bool) {
+        return hf > MIN_HEALTH_FACTOR && hf <= triggerHF;
+    }
+
     function _canQuote(Position memory position, PositionProtectionConfig storage settings)
         internal
         view
         returns (bool)
     {
-        return position.debt != 0 && position.allowance != 0 && position.healthFactor > MIN_HEALTH_FACTOR
-            && position.healthFactor <= settings.triggerHF;
+        return
+            position.debt != 0 && position.allowance != 0 && _withinTrigger(position.healthFactor, settings.triggerHF);
     }
 
     function _flashLoanAvailable(DataTypes.ReserveConfigurationMap memory reserve) internal pure returns (bool) {
@@ -318,7 +335,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         uint256 hf = position.healthFactor;
         require(position.debt != 0, UnsupportedPosition());
         require(sellLimit <= position.allowance, InsufficientCollateralAllowance());
-        require(hf > MIN_HEALTH_FACTOR && hf <= config.triggerHF, IneligibleHealthFactor(hf));
+        require(_withinTrigger(hf, config.triggerHF), IneligibleHealthFactor(hf));
         require(sellLimit <= position.collateralBalance, UnsupportedPosition());
     }
 

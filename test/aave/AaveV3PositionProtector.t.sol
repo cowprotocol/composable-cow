@@ -366,6 +366,10 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         _fill(trade, PROCEEDS);
         assertEq(debt.balanceOf(borrower), DEBT - USDC_LOAN);
         _register(market, protector, TARGET);
+        // Keep the new position eligible to test rejection of the already filled UID.
+        vm.mockCall(
+            address(market), abi.encodeCall(IPool.getUserAccountData, (borrower)), abi.encode(0, 0, 0, 0, 0, TRIGGER)
+        );
         vm.expectRevert(IAavePositionProtector.InvalidLoan.selector);
         _fill(trade, PROCEEDS);
     }

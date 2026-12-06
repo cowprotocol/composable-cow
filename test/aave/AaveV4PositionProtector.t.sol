@@ -18,6 +18,7 @@ import {ICowSettlement, FlashLoanRouter} from "../../lib/flash-loan-router/src/F
 import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol";
 import {AaveV4PositionProtector} from "../../src/aave/AaveV4PositionProtector.sol";
 import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
+import {IConditionalOrder} from "../../src/interfaces/IConditionalOrder.sol";
 import {ComposableCoW} from "../../src/ComposableCoW.sol";
 import {CoWProtocol} from "../helpers/CoWProtocol.t.sol";
 
@@ -181,6 +182,48 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
         address debtToken = makeAddr("debt");
         vm.prank(address(router));
         protector.flashLoanAndCallBack(lender, debtToken, 1e6, "");
+    }
+
+    function test_registryPreviewReadsTheWholePositionHealthFactor() external {
+        vm.startPrank(borrower);
+        protector.cancel();
+        protector.registerProtection(ISpoke(spoke), COLLATERAL, DEBT, 1.2e18, 1.7e18, MAX_ORACLE_PRICE_DISCOUNT_BPS);
+        vm.stopPrank();
+        ComposableCoW registry = protector.composableCoW();
+        IConditionalOrder.ConditionalOrderParams memory params =
+            IConditionalOrder.ConditionalOrderParams(handler, 0, "");
+        bytes memory quote = abi.encode(
+            AavePositionProtection.Quote(
+                IERC20(makeAddr("collateral")),
+                IERC20(makeAddr("debt")),
+                0.01 ether,
+                1e6,
+                "}}}",
+                uint32(block.timestamp + 5 minutes),
+                999_500
+            )
+        );
+        ISpoke.UserAccountData memory account = ISpoke(spoke).getUserAccountData(borrower);
+        bytes memory readAccount = abi.encodeCall(ISpoke.getUserAccountData, (borrower));
+        account.healthFactor = 1.21e18;
+        vm.mockCall(spoke, readAccount, abi.encode(account));
+        vm.expectRevert(
+            abi.encodeWithSelector(IConditionalOrder.PollTryNextBlock.selector, "position outside protection trigger")
+        );
+        registry.getTradeableOrderWithSignature(address(protector), params, quote, new bytes32[](0));
+
+        account.healthFactor = 1.2e18;
+        vm.mockCall(spoke, readAccount, abi.encode(account));
+        (GPv2Order.Data memory order,) =
+            registry.getTradeableOrderWithSignature(address(protector), params, quote, new bytes32[](0));
+        assertEq(order.receiver, address(protector));
+
+        account.healthFactor = 1e18;
+        vm.mockCall(spoke, readAccount, abi.encode(account));
+        vm.expectRevert(
+            abi.encodeWithSelector(IConditionalOrder.PollTryNextBlock.selector, "position outside protection trigger")
+        );
+        registry.getTradeableOrderWithSignature(address(protector), params, quote, new bytes32[](0));
     }
 
     function test_healthFactorAboveTriggerAfterQuoteBlocksLoan() external {

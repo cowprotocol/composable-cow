@@ -19,6 +19,11 @@ import {GPv2Signing} from "cowprotocol/contracts/mixins/GPv2Signing.sol";
 import {ICowSettlement} from "../../lib/flash-loan-router/src/interface/ICowSettlement.sol";
 import {Loan} from "../../lib/flash-loan-router/src/library/Loan.sol";
 
+interface IAaveProtectionTrigger {
+    /// @notice Whether the position can be protected or this exact order is already settling.
+    function isOrderEligible(GPv2Order.Data calldata order) external view returns (bool);
+}
+
 /// @notice Builds a full-fill buy order for the debt token needed to repay a flash loan.
 contract AavePositionProtection is BaseConditionalOrder {
     struct PortfolioValues {
@@ -177,9 +182,9 @@ contract AavePositionProtection is BaseConditionalOrder {
     /// @inheritdoc IConditionalOrderGenerator
     function getTradeableOrder(address owner, address, bytes32, bytes calldata, bytes calldata offchainInput)
         public
-        pure
+        view
         override
-        returns (GPv2Order.Data memory)
+        returns (GPv2Order.Data memory order)
     {
         // Watchtower must supply a quote.
         if (offchainInput.length == 0) revert IConditionalOrder.PollTryNextBlock("repayment quote required");
@@ -201,7 +206,7 @@ contract AavePositionProtection is BaseConditionalOrder {
             )
         );
 
-        return GPv2Order.Data({
+        order = GPv2Order.Data({
             sellToken: quote.sellToken,
             buyToken: quote.buyToken,
             receiver: owner,
@@ -215,5 +220,8 @@ contract AavePositionProtection is BaseConditionalOrder {
             sellTokenBalance: GPv2Order.BALANCE_ERC20,
             buyTokenBalance: GPv2Order.BALANCE_ERC20
         });
+        if (!IAaveProtectionTrigger(owner).isOrderEligible(order)) {
+            revert IConditionalOrder.PollTryNextBlock("position outside protection trigger");
+        }
     }
 }
