@@ -13,6 +13,7 @@ import {GPv2Settlement} from "cowprotocol/contracts/GPv2Settlement.sol";
 import {IFlashLoanRouter} from "../../lib/flash-loan-router/src/interface/IFlashLoanRouter.sol";
 import {ComposableCoW} from "../ComposableCoW.sol";
 import {ERC1271Forwarder} from "../ERC1271Forwarder.sol";
+import {IAaveProtectionTrigger} from "../types/AavePositionProtection.sol";
 import {IConditionalOrder} from "../interfaces/IConditionalOrder.sol";
 import {ConditionalOrdersUtilsLib} from "../types/ConditionalOrdersUtilsLib.sol";
 import {GPv2Trade} from "cowprotocol/contracts/libraries/GPv2Trade.sol";
@@ -22,7 +23,7 @@ import {Loan as RouterLoan} from "../../lib/flash-loan-router/src/library/Loan.s
 import {IAavePositionProtector} from "./interfaces/IAavePositionProtector.sol";
 
 /// @notice Shares Aave protection rule and settlement logic across markets.
-abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionProtector {
+abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionProtector, IAaveProtectionTrigger {
     using SafeERC20 for IERC20;
     using ReserveConfiguration for DataTypes.ReserveConfigurationMap;
 
@@ -56,6 +57,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     uint256 private constant SIGNER_SIZE = 20;
 
     bytes32 private transient activeOrderDigest;
+    bytes32 private immutable orderDomainSeparator;
 
     uint256 private constant MIN_HEALTH_FACTOR = 1e18;
 
@@ -95,7 +97,8 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         require(address(settlement_).code.length != 0, InvalidDeployment());
         address vaultRelayer_ = address(settlement_.vaultRelayer());
         require(vaultRelayer_.code.length != 0, InvalidDeployment());
-        require(registry.domainSeparator() == settlement_.domainSeparator(), InvalidDeployment());
+        orderDomainSeparator = registry.domainSeparator();
+        require(orderDomainSeparator == settlement_.domainSeparator(), InvalidDeployment());
 
         handler = handler_;
         pool = pool_;
@@ -150,6 +153,24 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         (inputs.collateralPrice, inputs.debtPrice, inputs.collateralDecimals, inputs.debtDecimals) =
             _marketPrices(config.collateralToken, config.debtToken);
         inputs.premiumBps = pool.FLASHLOAN_PREMIUM_TOTAL();
+    }
+
+    /// @inheritdoc IAaveProtectionTrigger
+    function isOrderEligible(bytes calldata staticInput, GPv2Order.Data calldata order)
+        external
+        view
+        override
+        returns (bool)
+    {
+        address borrower = abi.decode(staticInput, (address));
+        Loan memory loan = _readLoan();
+        if (loan.phase == LoanPhase.Settling) {
+            return loan.borrower == borrower && activeOrderDigest == GPv2Order.hash(order, orderDomainSeparator);
+        }
+        PositionProtectionConfig storage config = configs[borrower];
+        if (config.cap == 0 || _isExpired(config.expiry)) return false;
+        uint256 hf = _healthFactor(borrower);
+        return _withinTrigger(hf, config.triggerHF);
     }
 
     /// @notice Allows settlement to verify only the order authorized for the active loan.
@@ -219,7 +240,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     {
         bytes memory signature;
         (borrower, order, signature) = _orderFromCallback(callbackData);
-        bytes32 digest = GPv2Order.hash(order, composableCoW.domainSeparator());
+        bytes32 digest = GPv2Order.hash(order, orderDomainSeparator);
         require(super.isValidSignature(digest, signature) == this.isValidSignature.selector, InvalidLoan());
         activeOrderDigest = digest;
     }
@@ -354,13 +375,17 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
     // Rule checks and registration
 
+    function _withinTrigger(uint256 hf, uint64 triggerHF) private pure returns (bool) {
+        return hf > MIN_HEALTH_FACTOR && hf <= triggerHF;
+    }
+
     function _canQuote(Position memory position, PositionProtectionConfig storage config)
         internal
         view
         returns (bool)
     {
-        return position.debt != 0 && position.allowance >= config.cap && position.healthFactor > MIN_HEALTH_FACTOR
-            && position.healthFactor <= config.triggerHF;
+        return position.debt != 0 && position.allowance >= config.cap
+            && _withinTrigger(position.healthFactor, config.triggerHF);
     }
 
     function _flashLoanAvailable(DataTypes.ReserveConfigurationMap memory reserve) internal pure returns (bool) {
@@ -377,7 +402,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         Position memory position = _requirePositionAndAllowance(borrower, config);
         debt = position.debt;
         uint256 hf = position.healthFactor;
-        require(hf > MIN_HEALTH_FACTOR && hf <= config.triggerHF, IneligibleHealthFactor(hf));
+        require(_withinTrigger(hf, config.triggerHF), IneligibleHealthFactor(hf));
     }
 
     function _requirePositionAndAllowance(address borrower, PositionProtectionConfig storage config)
