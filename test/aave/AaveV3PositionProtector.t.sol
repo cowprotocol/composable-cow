@@ -365,6 +365,8 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         _register(market, protector, TARGET);
         _fill(trade, PROCEEDS);
         assertEq(debt.balanceOf(borrower), DEBT - USDC_LOAN);
+        vm.prank(borrower);
+        aWeth.approve(address(protector), APPROVAL);
         _register(market, protector, TARGET);
         // Keep the new position eligible to test rejection of the already filled UID.
         vm.mockCall(

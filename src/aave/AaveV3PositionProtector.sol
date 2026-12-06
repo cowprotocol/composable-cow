@@ -64,6 +64,16 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         _registerProtection(config, uint192(cap), expiry);
     }
 
+    /// @notice Returns the V3 position and market data for pricing a trade.
+    function quoteInputs() external view returns (PositionQuoteData memory inputs) {
+        (inputs,) = _quoteInputs();
+    }
+
+    /// @notice Whether this rule still needs protection, even when a permission prevents quoting.
+    function protectionTriggered() external view returns (bool) {
+        return _isActive() && _healthFactor(config) <= config.triggerHF;
+    }
+
     function _canonicalPool(address market) private view returns (bool) {
         if (market.code.length == 0) return false;
         IPoolAddressesProvider provider = IPool(market).ADDRESSES_PROVIDER();
@@ -96,8 +106,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         }
     }
 
-    /// @inheritdoc BaseAavePositionProtector
-    function _collateralBalance(PositionProtectionConfig storage config) internal view override returns (uint256) {
+    function _collateralBalance(PositionProtectionConfig storage config) internal view returns (uint256) {
         return IERC20(IPool(config.market).getReserveAToken(address(config.collateralToken))).balanceOf(borrower);
     }
 
@@ -105,16 +114,18 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     function _restoreCollateral(PositionProtectionConfig storage config, uint256 amount)
         internal
         override
-        returns (uint256 walletRefund)
+        returns (uint256 restored)
     {
         IPool pool = IPool(config.market);
         IERC20 collateral = config.collateralToken;
+        uint256 suppliedBefore = _collateralBalance(config);
         uint256 income = pool.getReserveNormalizedIncome(address(collateral));
         if (TokenMath.getATokenMintScaledAmount(amount, income) != 0) {
             collateral.forceApprove(config.market, amount);
             try pool.supply(address(collateral), amount, borrower, 0) {
                 collateral.forceApprove(config.market, 0);
-                return 0;
+                uint256 credit = _collateralBalance(config) - suppliedBefore;
+                return Math.min(credit, amount);
             } catch (bytes memory reason) {
                 // A reduced supply cap can prevent restoring the unused collateral to the position.
                 if (bytes4(reason) != Errors.SupplyCapExceeded.selector) {
@@ -127,7 +138,11 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         }
         uint256 beforeRefund = collateral.balanceOf(borrower);
         collateral.safeTransfer(borrower, amount);
-        return collateral.balanceOf(borrower) - beforeRefund;
+        require(
+            collateral.balanceOf(borrower) - beforeRefund == amount && _collateralBalance(config) == suppliedBefore,
+            UnexpectedTokenMovement()
+        );
+        return amount;
     }
 
     /// @inheritdoc BaseAavePositionProtector
@@ -176,7 +191,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
             !collateral.configuration.getActive() || collateral.configuration.getPaused()
                 || collateral.configuration.getFrozen() || !borrowed.configuration.getActive()
                 || borrowed.configuration.getPaused()
-                || !_flashLoanAvailable(flashLender.getConfiguration(address(config.debtToken)))
+                || !_isFlashLoanEnabled(flashLender.getConfiguration(address(config.debtToken)))
         ) return position;
         position.debt = IERC20(borrowed.variableDebtTokenAddress).balanceOf(borrower);
         // Aave stores the reserve's liquidation threshold in a 16-bit field.
@@ -191,9 +206,11 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
 
     /// @inheritdoc BaseAavePositionProtector
     function _repayDebt(PositionProtectionConfig storage config, uint256 repayment) internal override {
-        IPool(config.market).repay(
-            address(config.debtToken), repayment, uint256(DataTypes.InterestRateMode.VARIABLE), borrower
-        );
+        IERC20 debt = config.debtToken;
+        address pool = config.market;
+        debt.forceApprove(pool, repayment);
+        IPool(pool).repay(address(debt), repayment, uint256(DataTypes.InterestRateMode.VARIABLE), borrower);
+        debt.forceApprove(pool, 0);
     }
 
     /// @inheritdoc BaseAavePositionProtector
@@ -204,10 +221,5 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     /// @inheritdoc BaseAavePositionProtector
     function _healthFactor(PositionProtectionConfig storage config) internal view override returns (uint256 hf) {
         (,,,,, hf) = IPool(config.market).getUserAccountData(borrower);
-    }
-
-    /// @inheritdoc BaseAavePositionProtector
-    function _repaymentSpender(PositionProtectionConfig storage config) internal view override returns (address) {
-        return config.market;
     }
 }
