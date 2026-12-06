@@ -8,27 +8,28 @@ import {AavePositionProtectionHandler} from "../../src/aave/AavePositionProtecti
 import {IPositionProtectionOrderValidator} from "../../src/aave/interfaces/IPositionProtectionOrderValidator.sol";
 
 contract AavePositionProtectionHandlerTest is Test {
-    function test_newSetupChangesOrderIdentity() external {
+    function test_buildsOrderWithQuotedAppData() external {
         AavePositionProtectionHandler handler = new AavePositionProtectionHandler();
         uint256 sellAmount = 1 ether;
+        uint256 buyAmount = 1e6;
         uint32 validTo = uint32(block.timestamp + 5 minutes);
-        bytes memory quote = abi.encode(AavePositionProtectionHandler.Quote(sellAmount, 1e6, "}}}", validTo));
+        bytes32 appData = keccak256("quote app data");
+        bytes memory quote = abi.encode(AavePositionProtectionHandler.Quote(sellAmount, buyAmount, appData, validTo));
         address sender = makeAddr("sender");
-        bytes32[2] memory appData;
+        address collateral = makeAddr("collateral");
+        address debt = makeAddr("debt");
+        bytes memory validation =
+            abi.encodeCall(IPositionProtectionOrderValidator.validateOrder, (sellAmount, validTo, sender));
+        vm.mockCall(address(this), validation, abi.encode(collateral, debt));
+        vm.expectCall(address(this), validation);
 
-        for (uint256 i; i < appData.length; ++i) {
-            bytes32 setupId = bytes32(i + 1);
-            bytes memory validation =
-                abi.encodeCall(IPositionProtectionOrderValidator.validateOrder, (setupId, sellAmount, validTo, sender));
-            vm.mockCall(address(this), validation, abi.encode(makeAddr("collateral"), makeAddr("debt")));
-            vm.expectCall(address(this), validation);
-            GPv2Order.Data memory order =
-                handler.getTradeableOrder(address(this), sender, bytes32(0), abi.encode(setupId), quote);
-            assertEq(order.receiver, address(this));
-            assertFalse(order.partiallyFillable);
-            appData[i] = order.appData;
-        }
-
-        assertTrue(appData[0] != appData[1]);
+        GPv2Order.Data memory order = handler.getTradeableOrder(address(this), sender, bytes32(0), "", quote);
+        assertEq(order.appData, appData);
+        assertEq(address(order.sellToken), collateral);
+        assertEq(address(order.buyToken), debt);
+        assertEq(order.sellAmount, sellAmount);
+        assertEq(order.buyAmount, buyAmount);
+        assertEq(order.receiver, address(this));
+        assertFalse(order.partiallyFillable);
     }
 }
