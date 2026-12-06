@@ -14,19 +14,13 @@ import {ComposableCoW} from "../ComposableCoW.sol";
 import {ERC1271Forwarder} from "../ERC1271Forwarder.sol";
 import {IConditionalOrder} from "../interfaces/IConditionalOrder.sol";
 import {ConditionalOrdersUtilsLib} from "../types/ConditionalOrdersUtilsLib.sol";
-import {AaveProtectionSettlement} from "./AaveProtectionSettlement.sol";
+import {AavePositionProtectionHandler} from "./AavePositionProtectionHandler.sol";
 import {IAavePositionProtector} from "./interfaces/IAavePositionProtector.sol";
 
 /// @notice Shares Aave protection rule and settlement logic across markets.
 abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionProtector {
     using SafeERC20 for IERC20;
     using ReserveConfiguration for DataTypes.ReserveConfigurationMap;
-
-    /// @notice The borrower's position protection settings and the version used in their order ID.
-    struct Rule {
-        uint96 version; // Keep the version after clearing the settings so old orders stay invalid.
-        PositionProtectionConfig config;
-    }
 
     /// @notice The stage of the flash loan. Only Settling lets CoW verify a fill.
     enum LoanPhase {
@@ -37,17 +31,17 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
     }
 
-    /// @notice The position protection rule and amounts for the current flash loan.
-    struct Loan {
-        bytes32 ruleId;
-        uint256 amount; // Loan principal until settlement returns, then the collateral spent.
-        LoanPhase phase;
+    /// @notice Terms authenticated against the registered conditional order before borrowing.
+    struct OrderTerms {
+        uint256 sellLimit;
+        uint256 buyAmount;
+        bytes uid;
     }
 
     /// @notice The balances and Aave settings used to check and quote a position.
     struct Position {
         uint256 debt;
-        uint16 liquidationThresholdBps;
+        uint16 collateralFactorBps;
         uint256 allowance;
         uint256 healthFactor;
         uint256 collateralBalance;
@@ -56,37 +50,41 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
     uint256 private constant MIN_HEALTH_FACTOR = 1e18;
 
-    // ERC-7201 root for the three consecutive transient slots, in Loan field order.
-    // cast index-erc7201 composable-cow.aave-protection.loan
-    uint256 private constant LOAN_RULE_SLOT = 0xf50644ecfb868e820df21e00da54e3e7ea7d9c344c5f4fa9b1fcc545ac2b0200;
+    LoanPhase private transient phase;
+    bytes32 private transient pendingCallback;
+    uint256 private transient activeSellLimit;
+    uint256 private transient collateralSpent;
 
-    /// @notice Aave V3 Pool that lends collateral and collects the flash-loan repayment.
-    IPool internal immutable pool;
+    /// @notice The account whose debt this protector repays.
+    address public immutable borrower;
+    /// @notice Aave V3 Pool that lends the debt token and collects the flash-loan repayment.
+    IPool internal immutable flashLender;
     /// @notice Flash-loan router allowed to start a fill.
     IFlashLoanRouter private immutable router;
     /// @notice Conditional order handler used to register and check protection orders.
-    IConditionalOrder private immutable handler;
+    IConditionalOrder internal immutable handler;
     /// @notice CoW settlement contract that can verify the order during a fill.
-    address private immutable settlement;
+    GPv2Settlement private immutable settlement;
     /// @notice Contract allowed to pull the sell token during CoW settlement.
     address private immutable vaultRelayer;
-    /// @notice Contract approved to pull the debt token for repayment. This is the V3 Pool or V4 Giver.
-    address private immutable repaymentSpender;
 
-    mapping(address borrower => Rule) private rules;
+    PositionProtectionConfig private config;
+    uint256 private setupNumber;
+    uint192 private collateralCap;
+    uint32 private ruleExpiry;
 
     constructor(
         IConditionalOrder handler_,
         ComposableCoW registry,
-        IPool pool_,
+        IPool flashLender_,
         IFlashLoanRouter router_,
-        address repaymentSpender_
+        address borrower_
     ) ERC1271Forwarder(registry) {
         require(address(handler_).code.length != 0, InvalidDeployment());
         require(address(registry).code.length != 0, InvalidDeployment());
-        require(address(pool_).code.length != 0, InvalidDeployment());
+        require(address(flashLender_).code.length != 0, InvalidDeployment());
         require(address(router_).code.length != 0, InvalidDeployment());
-        require(repaymentSpender_.code.length != 0, InvalidDeployment());
+        require(borrower_ != address(0), InvalidDeployment());
 
         GPv2Settlement settlement_ = GPv2Settlement(payable(address(router_.settlementContract())));
         require(address(settlement_).code.length != 0, InvalidDeployment());
@@ -95,90 +93,91 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         require(registry.domainSeparator() == settlement_.domainSeparator(), InvalidDeployment());
 
         handler = handler_;
-        pool = pool_;
+        borrower = borrower_;
+        flashLender = flashLender_;
         router = router_;
-        settlement = address(settlement_);
+        settlement = settlement_;
         vaultRelayer = vaultRelayer_;
-        repaymentSpender = repaymentSpender_;
     }
 
-    /// @inheritdoc IAavePositionProtector
-    function registerProtection(PositionProtectionConfig calldata config) external override returns (bytes32 id) {
-        require(_readLoan().phase == LoanPhase.Idle, InvalidRule());
-        require(config.triggerHF > MIN_HEALTH_FACTOR && config.targetHF > config.triggerHF, InvalidRule());
-        require(config.cap != 0, InvalidRule());
-        require(!_isExpired(config.expiry), InvalidRule());
-        require(config.maxPriceDiscountBps < ConditionalOrdersUtilsLib.MAX_BPS, InvalidRule());
-
-        Rule storage rule = rules[msg.sender];
-        if (rule.config.cap != 0) {
-            require(_isExpired(rule.config.expiry), InvalidRule());
-            // An expired registration still exists in ComposableCoW until removed.
-            bytes32 expiredId = bytes32(abi.encodePacked(msg.sender, rule.version));
-            composableCoW.remove(composableCoW.hash(_orderParams(expiredId)));
+    /// @notice Saves one active setup and registers its order under a fresh setup number.
+    function _registerProtection(PositionProtectionConfig memory settings, uint192 cap, uint32 expiry)
+        internal
+        returns (bytes32 id)
+    {
+        require(msg.sender == borrower, BorrowerOnly());
+        require(phase == LoanPhase.Idle, InvalidRule());
+        if (config.market != address(0)) {
+            require(ruleExpiry != 0 && block.timestamp >= ruleExpiry, InvalidRule());
+            _clearProtection();
         }
+        require(settings.triggerHF > MIN_HEALTH_FACTOR && settings.targetHF > settings.triggerHF, InvalidRule());
+        require(settings.maxOraclePriceDiscountBps < ConditionalOrdersUtilsLib.MAX_BPS, InvalidRule());
 
-        // The address locates the borrower. The version distinguishes replacement rules.
-        id = bytes32(abi.encodePacked(msg.sender, ++rule.version));
-        rule.config = config;
-        _requirePositionAndAllowance(msg.sender, rule.config);
+        require(cap != 0 && (expiry == 0 || block.timestamp < expiry), InvalidRule());
+        collateralCap = cap;
+        ruleExpiry = expiry;
+        config = settings;
+        require(_position(config, false).debt != 0, UnsupportedPosition());
+
+        // Never reuse an order identity when the borrower enables protection again.
+        id = bytes32(++setupNumber);
         composableCoW.create(_orderParams(id), true);
     }
 
     /// @inheritdoc IAavePositionProtector
-    function cancel(bytes32 ruleId) external override {
-        require(address(bytes20(ruleId)) == msg.sender, BorrowerOnly());
-        require(_readLoan().phase == LoanPhase.Idle, InvalidRule());
-        require(_isCurrentRule(rules[msg.sender], ruleId), InvalidRule());
-        _clearRule(ruleId);
+    function cancel() external override {
+        require(msg.sender == borrower, BorrowerOnly());
+        require(phase == LoanPhase.Idle, InvalidRule());
+        require(config.market != address(0), InvalidRule());
+        _clearProtection();
     }
 
     /// @inheritdoc IAavePositionProtector
-    function quoteInputs(bytes32 ruleId) external view override returns (PositionQuoteData memory inputs) {
-        address borrower = address(bytes20(ruleId));
-        Rule storage rule = rules[borrower];
-        if (!_isCurrentRule(rule, ruleId)) return inputs;
+    function quoteInputs(bytes32 setupId) public view virtual override returns (PositionQuoteData memory inputs) {
+        if (!_isActiveSetup(setupId)) return inputs;
 
-        PositionProtectionConfig storage config = rule.config;
-        inputs.borrower = borrower;
+        inputs.active = true;
         inputs.config = config;
-        if (_isExpired(config.expiry)) return inputs;
+        inputs.expiry = ruleExpiry;
 
-        Position memory position = _position(borrower, config, true);
+        Position memory position = _position(config, true);
         inputs.debtAmount = position.debt;
-        inputs.liquidationThresholdBps = position.liquidationThresholdBps;
-        inputs.healthFactor = position.healthFactor;
-        inputs.allowance = position.allowance;
-
-        // Leave the lender unset until the position and market pass the quote checks.
+        inputs.collateralFactorBps = position.collateralFactorBps;
+        inputs.allowance = Math.min(position.allowance, collateralCap);
         if (position.collateralBalance == 0) return inputs;
 
-        inputs.flashLender = address(pool);
+        inputs.canQuote = true;
+        inputs.flashLender = address(flashLender);
         inputs.collateralBalance = position.collateralBalance;
         inputs.collateralDebitBuffer = position.collateralDebitBuffer;
-        (inputs.collateralPrice, inputs.debtPrice, inputs.collateralDecimals, inputs.debtDecimals) =
-            _marketPrices(config.collateralToken, config.debtToken);
-        inputs.premiumBps = pool.FLASHLOAN_PREMIUM_TOTAL();
+        (inputs.collateralOraclePrice, inputs.debtOraclePrice, inputs.collateralDecimals, inputs.debtDecimals) =
+            _marketPrices(config);
+        inputs.flashLoanFeeBps = flashLender.FLASHLOAN_PREMIUM_TOTAL();
     }
 
-    /// @inheritdoc IAavePositionProtector
-    function validateOrder(bytes32 ruleId, uint256 sellAmount, uint32 validTo, address sender)
+    /// @notice Whether this rule still needs protection, even when a permission prevents quoting.
+    function protectionTriggered(bytes32 setupId) external view returns (bool) {
+        return _isActiveSetup(setupId) && _healthFactor(config) <= config.triggerHF;
+    }
+
+    /// @notice Checks the active setup, fresh position, and loan if CoW is settling the order.
+    function validateOrder(bytes32 setupId, uint256 sellAmount, uint32 validTo, address sender)
         external
         view
         override
         returns (address sellToken, address buyToken)
     {
-        // A preview can run before a loan exists. A fill must match the active loan.
-        if (sender == settlement) {
-            Loan memory loan = _readLoan();
-            require(
-                loan.phase == LoanPhase.Settling && loan.ruleId == ruleId && loan.amount == sellAmount, InvalidLoan()
-            );
+        require(
+            _isActiveSetup(setupId) && validTo > block.timestamp && (ruleExpiry == 0 || validTo <= ruleExpiry),
+            InvalidRule()
+        );
+        if (sender == address(settlement)) {
+            // Repayment has already changed the position by the time Settlement verifies the signature.
+            require(phase == LoanPhase.Settling && activeSellLimit == sellAmount, InvalidLoan());
+        } else {
+            _requireEligible(sellAmount);
         }
-
-        (address borrower, PositionProtectionConfig storage config) = _config(ruleId);
-        require(validTo > block.timestamp && (config.expiry == 0 || validTo <= config.expiry), InvalidRule());
-        _requireEligible(borrower, config, sellAmount);
         return (address(config.collateralToken), address(config.debtToken));
     }
 
@@ -187,41 +186,40 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         external
         override
     {
-        require(msg.sender == address(router), InvalidLoan());
-        require(lender == address(pool), InvalidLoan());
-        require(_readLoan().phase == LoanPhase.Idle, InvalidLoan());
+        require(
+            msg.sender == address(router) && lender == address(flashLender) && phase == LoanPhase.Idle, InvalidLoan()
+        );
+        require(_isActiveSetup(bytes32(setupNumber)), InvalidRule());
+        require(token == address(config.debtToken) && amount != 0, InvalidLoan());
+        uint256 debtBefore = _debtBalance(config);
+        require(amount <= debtBefore, InvalidLoan());
 
-        // Find the rule in the forwarded trade. Its signature is checked during settlement.
-        bytes32 ruleId = AaveProtectionSettlement.ruleId(callbackData, handler);
-        (address borrower, PositionProtectionConfig storage config) = _config(ruleId);
-        IERC20 collateral = config.collateralToken;
-        require(token == address(collateral), InvalidLoan());
+        OrderTerms memory terms;
+        uint256 signedPrincipal;
+        (terms.sellLimit, terms.buyAmount, terms.uid, signedPrincipal) =
+            AavePositionProtectionHandler(address(handler)).orderFromCallback(callbackData);
+        require(signedPrincipal == amount && settlement.filledAmount(terms.uid) == 0, InvalidLoan());
+        uint256 collateralBefore = config.collateralToken.balanceOf(address(this));
+        uint256 fundsBefore = config.debtToken.balanceOf(address(this));
+        bytes memory data = abi.encode(terms, callbackData, fundsBefore);
+        pendingCallback = keccak256(abi.encode(amount, keccak256(data)));
+        phase = LoanPhase.Borrowing;
+        flashLender.flashLoanSimple(address(this), token, amount, data, 0);
 
-        uint256 debtBefore = _requireEligible(borrower, config, amount);
-        uint256 collateralBefore = collateral.balanceOf(address(this));
-
-        // Aave calls executeOperation and collects the repayment before this call returns.
-        _writeLoan(Loan(ruleId, amount, LoanPhase.Borrowing));
-        // V3 Core funds both versions. Unlike full flashLoan, flashLoanSimple applies the configured premium.
-        pool.flashLoanSimple(address(this), token, amount, callbackData, 0);
-
-        Loan memory completed = _readLoan();
-        require(completed.phase == LoanPhase.Repaying, UnexpectedTokenMovement());
-        require(collateral.balanceOf(address(this)) == collateralBefore, UnexpectedTokenMovement());
-        require(collateral.allowance(address(this), address(pool)) == 0, UnexpectedTokenMovement());
-        require(collateral.allowance(address(this), vaultRelayer) == 0, UnexpectedTokenMovement());
-        require(config.debtToken.allowance(address(this), repaymentSpender) == 0, UnexpectedTokenMovement());
-
-        // Check the borrower's position after Aave has collected the loan repayment.
-        require(_debtBalance(borrower, config) < debtBefore, DebtNotReduced());
-        uint256 finalHF = _healthFactor(borrower);
+        require(phase == LoanPhase.Repaying, InvalidLoan());
+        require(
+            config.collateralToken.balanceOf(address(this)) == collateralBefore
+                && config.debtToken.balanceOf(address(this)) == fundsBefore
+                && config.debtToken.allowance(address(this), lender) == 0,
+            UnexpectedTokenMovement()
+        );
+        require(_debtBalance(config) < debtBefore, DebtNotReduced());
+        uint256 finalHF = _healthFactor(config);
         require(finalHF >= config.targetHF, TargetHealthFactorMissed(finalHF));
-
-        _clearRule(ruleId);
-        emit ProtectionUsed(ruleId, completed.amount, finalHF);
-
-        // The router can settle another borrower's order in the same transaction.
-        _writeLoan(Loan(bytes32(0), 0, LoanPhase.Idle));
+        _clearProtection();
+        emit ProtectionUsed(bytes32(setupNumber), collateralSpent, finalHF);
+        collateralSpent = 0;
+        phase = LoanPhase.Idle;
     }
 
     /// @inheritdoc IAavePositionProtector
@@ -230,195 +228,152 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         override
         returns (bool accepted)
     {
-        require(msg.sender == address(pool) && initiator == address(this), InvalidLoan());
-        Loan memory loan = _readLoan();
-        require(loan.phase == LoanPhase.Borrowing && loan.amount == amount, InvalidLoan());
-
-        address borrower = address(bytes20(loan.ruleId));
-        PositionProtectionConfig storage config = rules[borrower].config;
-        require(asset == address(config.collateralToken), InvalidLoan());
-        require(premium <= config.cap - amount, CollateralCapExceeded());
-
-        // Take the oracle snapshot before CoW runs any solver interactions.
-        (uint256 priceNumerator, uint256 priceDenominator) = _oraclePriceFloor(config);
-        uint256 proceeds = _settleAndRepay(borrower, config, loan, data);
-
-        // Repaying debt first lets Aave check the collateral withdrawal against the reduced debt.
+        require(msg.sender == address(flashLender) && initiator == address(this), InvalidLoan());
+        require(phase == LoanPhase.Borrowing && asset == address(config.debtToken), InvalidLoan());
+        require(pendingCallback == keccak256(abi.encode(amount, keccak256(data))), InvalidLoan());
+        pendingCallback = 0;
+        (OrderTerms memory terms, bytes memory callbackData, uint256 originalFunds) =
+            abi.decode(data, (OrderTerms, bytes, uint256));
         uint256 repayment = amount + premium;
-        uint256 collateralSpent = _withdrawCollateral(borrower, config, repayment);
+        require(terms.buyAmount >= repayment, InvalidLoan());
+        (uint256 priceNumerator, uint256 priceDenominator) = _oraclePriceFloor();
 
-        // Use the actual collateral debit, including the premium and reserve rounding.
-        uint256 minimumProceeds = Math.mulDiv(collateralSpent, priceNumerator, priceDenominator, Math.Rounding.Up);
-        require(proceeds >= minimumProceeds, PriceBelowOracleFloor(proceeds, minimumProceeds));
+        IERC20 debt = config.debtToken;
+        require(debt.balanceOf(address(this)) == originalFunds + amount, UnexpectedTokenMovement());
+        address spender = _repaymentSpender(config);
+        debt.forceApprove(spender, amount);
+        _repayDebt(config, amount);
+        debt.forceApprove(spender, 0);
 
-        // CoW has finished checking the principal. Reuse its slot for the debit in ProtectionUsed.
-        loan.amount = collateralSpent;
-        _writeLoan(loan);
-        config.collateralToken.forceApprove(address(pool), repayment);
+        collateralSpent = _settle(terms, callbackData);
+        uint256 minimum = Math.mulDiv(collateralSpent, priceNumerator, priceDenominator, Math.Rounding.Up);
+        require(terms.buyAmount >= minimum, PriceBelowOracleFloor(terms.buyAmount, minimum));
+
+        // Only surplus from this execution belongs to the borrower. Preserve the earlier balance.
+        uint256 available = debt.balanceOf(address(this)) - originalFunds;
+        require(available >= repayment, UnexpectedTokenMovement());
+        if (available > repayment) debt.safeTransfer(borrower, available - repayment);
+        debt.forceApprove(address(flashLender), repayment);
         return true;
     }
 
-    // Settlement accounting
+    function _settle(OrderTerms memory terms, bytes memory callbackData) private returns (uint256 debit) {
+        IERC20 collateral = config.collateralToken;
+        uint256 withdrawn = _withdrawCollateral(config, terms.sellLimit);
+        require(withdrawn <= collateralCap, CollateralCapExceeded());
 
-    function _settleAndRepay(
-        address borrower,
-        PositionProtectionConfig storage config,
-        Loan memory loan,
-        bytes calldata data
-    ) private returns (uint256 proceeds) {
-        IERC20 debt = config.debtToken;
-        uint256 debtBalanceBefore = debt.balanceOf(address(this));
+        uint256 debtBeforeSwap = config.debtToken.balanceOf(address(this));
+        activeSellLimit = terms.sellLimit;
+        phase = LoanPhase.Settling;
+        collateral.forceApprove(vaultRelayer, terms.sellLimit);
+        router.borrowerCallBack(callbackData);
+        phase = LoanPhase.Repaying;
+        activeSellLimit = 0;
+        require(settlement.filledAmount(terms.uid) == terms.buyAmount, InvalidLoan());
+        require(
+            config.debtToken.balanceOf(address(this)) >= debtBeforeSwap + terms.buyAmount, UnexpectedTokenMovement()
+        );
 
-        {
-            IERC20 collateral = config.collateralToken;
-            uint256 collateralWithLoan = collateral.balanceOf(address(this));
-
-            // CoW may verify this order and pull exactly the principal during settlement.
-            loan.phase = LoanPhase.Settling;
-            _writeLoan(loan);
-            collateral.forceApprove(vaultRelayer, loan.amount);
-            router.borrowerCallBack(data);
-            // Close the signature check window as soon as settlement returns.
-            loan.phase = LoanPhase.Repaying;
-            _writeLoan(loan);
-
-            require(collateral.balanceOf(address(this)) == collateralWithLoan - loan.amount, UnexpectedTokenMovement());
-        }
-
-        uint256 debtBalanceAfter = debt.balanceOf(address(this));
-        require(debtBalanceAfter > debtBalanceBefore, DebtNotReduced());
-
-        // Only this fill's proceeds are available to repay this borrower.
-        proceeds = debtBalanceAfter - debtBalanceBefore;
-        uint256 repayment = Math.min(proceeds, _debtBalance(borrower, config));
-        require(repayment != 0, DebtNotReduced());
-
-        debt.forceApprove(repaymentSpender, repayment);
-        _repayDebt(borrower, config, repayment);
-        if (debt.allowance(address(this), repaymentSpender) != 0) debt.forceApprove(repaymentSpender, 0);
-
-        // Return only this fill's excess so unrelated funds stay in the executor.
-        uint256 surplus = debt.balanceOf(address(this)) - debtBalanceBefore;
-        if (surplus != 0) debt.safeTransfer(borrower, surplus);
+        uint256 unused = collateral.allowance(address(this), vaultRelayer);
+        if (unused == 0) return withdrawn;
+        collateral.forceApprove(vaultRelayer, 0);
+        uint256 beforeRestore = _collateralBalance(config);
+        uint256 walletRefund = _restoreCollateral(config, unused);
+        uint256 positionCredit = _collateralBalance(config) - beforeRestore;
+        // A direct refund and a resupply are exclusive. Count at most the WETH returned, even if shares round up.
+        require(walletRefund == 0 || (walletRefund == unused && positionCredit == 0), UnexpectedTokenMovement());
+        uint256 restored = walletRefund + Math.min(positionCredit, unused);
+        return withdrawn > restored ? withdrawn - restored : 0;
     }
 
-    function _oraclePriceFloor(PositionProtectionConfig storage config)
-        private
-        view
-        returns (uint256 numerator, uint256 denominator)
-    {
+    function _oraclePriceFloor() private view returns (uint256 numerator, uint256 denominator) {
         (uint256 collateralPrice, uint256 debtPrice, uint8 collateralDecimals, uint8 debtDecimals) =
-            _marketPrices(config.collateralToken, config.debtToken);
+            _marketPrices(config);
         uint256 bps = ConditionalOrdersUtilsLib.MAX_BPS;
         // Express the floor as debt base units per collateral base unit.
-        numerator = collateralPrice * (bps - config.maxPriceDiscountBps) * 10 ** uint256(debtDecimals);
+        numerator = collateralPrice * (bps - config.maxOraclePriceDiscountBps) * 10 ** uint256(debtDecimals);
         denominator = debtPrice * 10 ** uint256(collateralDecimals) * bps;
     }
 
     // Rule checks and registration
 
-    function _canQuote(Position memory position, PositionProtectionConfig storage config)
+    function _canQuote(Position memory position, PositionProtectionConfig storage settings)
         internal
         view
         returns (bool)
     {
-        return position.debt != 0 && position.allowance >= config.cap && position.healthFactor > MIN_HEALTH_FACTOR
-            && position.healthFactor <= config.triggerHF;
+        return position.debt != 0 && position.allowance != 0 && position.healthFactor > MIN_HEALTH_FACTOR
+            && position.healthFactor <= settings.triggerHF;
     }
 
     function _flashLoanAvailable(DataTypes.ReserveConfigurationMap memory reserve) internal pure returns (bool) {
         return reserve.getActive() && !reserve.getPaused() && reserve.getFlashLoanEnabled();
     }
 
-    function _requireEligible(address borrower, PositionProtectionConfig storage config, uint256 amount)
-        private
-        view
-        returns (uint256 debt)
-    {
-        require(!_isExpired(config.expiry) && amount != 0, InvalidRule());
-        require(amount <= config.cap, CollateralCapExceeded());
-        Position memory position = _requirePositionAndAllowance(borrower, config);
-        debt = position.debt;
+    function _requireEligible(uint256 sellLimit) private view {
+        require(sellLimit != 0 && sellLimit <= collateralCap, InvalidRule());
+        Position memory position = _position(config, true);
         uint256 hf = position.healthFactor;
-        require(hf > MIN_HEALTH_FACTOR && hf <= config.triggerHF, IneligibleHealthFactor(hf));
-    }
-
-    function _requirePositionAndAllowance(address borrower, PositionProtectionConfig storage config)
-        private
-        view
-        returns (Position memory position)
-    {
-        position = _position(borrower, config, false);
         require(position.debt != 0, UnsupportedPosition());
-        require(position.allowance >= config.cap, InsufficientCollateralAllowance());
+        require(sellLimit <= position.allowance, InsufficientCollateralAllowance());
+        require(hf > MIN_HEALTH_FACTOR && hf <= config.triggerHF, IneligibleHealthFactor(hf));
+        require(sellLimit <= position.collateralBalance, UnsupportedPosition());
     }
 
-    function _config(bytes32 id) private view returns (address borrower, PositionProtectionConfig storage config) {
-        borrower = address(bytes20(id));
-        Rule storage rule = rules[borrower];
-        require(_isCurrentRule(rule, id), InvalidRule());
-        return (borrower, rule.config);
-    }
-
-    function _isCurrentRule(Rule storage rule, bytes32 id) private view returns (bool) {
-        return rule.config.cap != 0 && rule.version == uint96(uint256(id));
-    }
-
-    function _isExpired(uint32 expiry) private view returns (bool) {
-        return expiry != 0 && expiry <= block.timestamp;
+    function _isActiveSetup(bytes32 id) private view returns (bool) {
+        return config.market != address(0) && bytes32(setupNumber) == id
+            && (ruleExpiry == 0 || block.timestamp < ruleExpiry);
     }
 
     function _orderParams(bytes32 id) private view returns (IConditionalOrder.ConditionalOrderParams memory) {
         return IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), abi.encode(id));
     }
 
-    function _clearRule(bytes32 id) private {
-        delete rules[address(bytes20(id))].config;
-        composableCoW.remove(composableCoW.hash(_orderParams(id)));
+    function _clearProtection() private {
+        delete config;
+        delete collateralCap;
+        delete ruleExpiry;
+        composableCoW.remove(composableCoW.hash(_orderParams(bytes32(setupNumber))));
     }
 
-    function _readLoan() private view returns (Loan memory loan) {
-        assembly ("memory-safe") {
-            mstore(loan, tload(LOAN_RULE_SLOT))
-            mstore(add(loan, 0x20), tload(add(LOAN_RULE_SLOT, 1)))
-            mstore(add(loan, 0x40), tload(add(LOAN_RULE_SLOT, 2)))
-        }
-    }
+    /// @notice Restores unused collateral and returns the amount delivered directly to the borrower's wallet.
+    function _restoreCollateral(PositionProtectionConfig storage settings, uint256 amount)
+        internal
+        virtual
+        returns (uint256 walletRefund);
 
-    function _writeLoan(Loan memory loan) private {
-        assembly ("memory-safe") {
-            tstore(LOAN_RULE_SLOT, mload(loan))
-            tstore(add(LOAN_RULE_SLOT, 1), mload(add(loan, 0x20)))
-            tstore(add(LOAN_RULE_SLOT, 2), mload(add(loan, 0x40)))
-        }
-    }
+    /// @notice Reads the underlying collateral credited to the borrower by the selected reserve.
+    function _collateralBalance(PositionProtectionConfig storage settings) internal view virtual returns (uint256);
 
-    function _withdrawCollateral(address borrower, PositionProtectionConfig storage config, uint256 repayment)
+    /// @notice Withdraws the maximum sale amount and returns the actual debit to the borrower's collateral.
+    function _withdrawCollateral(PositionProtectionConfig storage settings, uint256 repayment)
         internal
         virtual
         returns (uint256 spent);
 
-    function _marketPrices(IERC20 collateral, IERC20 debt)
+    /// @notice Reads oracle prices and decimals from the market holding the position.
+    function _marketPrices(PositionProtectionConfig storage settings)
         internal
         view
         virtual
         returns (uint256 collateralPrice, uint256 debtPrice, uint8 collateralDecimals, uint8 debtDecimals);
 
-    function _position(address borrower, PositionProtectionConfig storage config, bool forQuote)
+    /// @notice Reads position eligibility and, for quotes, the collateral balance and rounding bound.
+    function _position(PositionProtectionConfig storage settings, bool forQuote)
         internal
         view
         virtual
         returns (Position memory position);
 
-    function _repayDebt(address borrower, PositionProtectionConfig storage config, uint256 repayment)
-        internal
-        virtual;
+    /// @notice Repays debt for the borrower using loan funds approved to the repayment spender.
+    function _repayDebt(PositionProtectionConfig storage settings, uint256 repayment) internal virtual;
 
-    function _debtBalance(address borrower, PositionProtectionConfig storage config)
-        internal
-        view
-        virtual
-        returns (uint256);
+    /// @notice Returns the contract that pulls the debt token during repayment.
+    function _repaymentSpender(PositionProtectionConfig storage settings) internal view virtual returns (address);
 
-    function _healthFactor(address borrower) internal view virtual returns (uint256 hf);
+    /// @notice Reads the borrower's outstanding debt in the selected reserve.
+    function _debtBalance(PositionProtectionConfig storage settings) internal view virtual returns (uint256);
+
+    /// @notice Reads the account health factor from the selected market.
+    function _healthFactor(PositionProtectionConfig storage settings) internal view virtual returns (uint256 hf);
 }
