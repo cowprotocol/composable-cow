@@ -97,18 +97,5 @@ interface IAavePositionProtector {
     /// @param token Collateral token to borrow.
     /// @param amount Amount to borrow and sell in the CoW order.
     /// @param callbackData CoW settlement data forwarded by the flash-loan router.
-    function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData)
-        external;
-
-    /// @notice Checks the sale amount and order expiry against a position protection rule.
-    /// @param ruleId ID of the position protection rule carried by the order.
-    /// @param sellAmount Amount of collateral to sell.
-    /// @param validTo Last time the order may fill.
-    /// @param sender Caller forwarded by ComposableCoW, used to tell a preview from settlement.
-    /// @return sellToken Collateral token the order sells.
-    /// @return buyToken Debt token the order buys.
-    function validateOrder(bytes32 ruleId, uint256 sellAmount, uint32 validTo, address sender)
-        external
-        view
-        returns (address sellToken, address buyToken);
+    function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData) external;
 }

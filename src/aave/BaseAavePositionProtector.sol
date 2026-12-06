@@ -7,6 +7,7 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IPool} from "aave-v3-origin/contracts/interfaces/IPool.sol";
 import {ReserveConfiguration} from "aave-v3-origin/contracts/protocol/libraries/configuration/ReserveConfiguration.sol";
 import {DataTypes} from "aave-v3-origin/contracts/protocol/libraries/types/DataTypes.sol";
+import {GPv2Order} from "cowprotocol/contracts/libraries/GPv2Order.sol";
 import {GPv2Settlement} from "cowprotocol/contracts/GPv2Settlement.sol";
 
 import {IFlashLoanRouter} from "../../lib/flash-loan-router/src/interface/IFlashLoanRouter.sol";
@@ -34,7 +35,6 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         Borrowing, // Waiting for Aave to send the loan.
         Settling, // The router is settling the order.
         Repaying // The swap is done and Aave can collect repayment.
-
     }
 
     /// @notice The position protection rule and amounts for the current flash loan.
@@ -53,6 +53,8 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         uint256 collateralBalance;
         uint256 collateralDebitBuffer;
     }
+
+    bytes32 private transient activeOrderDigest;
 
     uint256 private constant MIN_HEALTH_FACTOR = 1e18;
 
@@ -161,25 +163,12 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         inputs.premiumBps = pool.FLASHLOAN_PREMIUM_TOTAL();
     }
 
-    /// @inheritdoc IAavePositionProtector
-    function validateOrder(bytes32 ruleId, uint256 sellAmount, uint32 validTo, address sender)
-        external
-        view
-        override
-        returns (address sellToken, address buyToken)
-    {
-        // A preview can run before a loan exists. A fill must match the active loan.
-        if (sender == settlement) {
-            Loan memory loan = _readLoan();
-            require(
-                loan.phase == LoanPhase.Settling && loan.ruleId == ruleId && loan.amount == sellAmount, InvalidLoan()
-            );
+    /// @notice Allows settlement to verify only the order authorized for the active loan.
+    function isValidSignature(bytes32 digest, bytes memory signature) public view override returns (bytes4) {
+        if (msg.sender == settlement) {
+            require(_readLoan().phase == LoanPhase.Settling && activeOrderDigest == digest, InvalidLoan());
         }
-
-        (address borrower, PositionProtectionConfig storage config) = _config(ruleId);
-        require(validTo > block.timestamp && (config.expiry == 0 || validTo <= config.expiry), InvalidRule());
-        _requireEligible(borrower, config, sellAmount);
-        return (address(config.collateralToken), address(config.debtToken));
+        return super.isValidSignature(digest, signature);
     }
 
     /// @inheritdoc IAavePositionProtector
@@ -191,11 +180,16 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         require(lender == address(pool), InvalidLoan());
         require(_readLoan().phase == LoanPhase.Idle, InvalidLoan());
 
-        // Find the rule in the forwarded trade. Its signature is checked during settlement.
-        bytes32 ruleId = AaveProtectionSettlement.ruleId(callbackData, handler);
+        (bytes32 ruleId, GPv2Order.Data memory order) = _checkOrderSignature(callbackData);
         (address borrower, PositionProtectionConfig storage config) = _config(ruleId);
         IERC20 collateral = config.collateralToken;
-        require(token == address(collateral), InvalidLoan());
+        require(token == address(collateral) && order.sellAmount == amount, InvalidLoan());
+        require(
+            address(order.sellToken) == token && address(order.buyToken) == address(config.debtToken), InvalidRule()
+        );
+        require(
+            order.validTo > block.timestamp && (config.expiry == 0 || order.validTo <= config.expiry), InvalidRule()
+        );
 
         uint256 debtBefore = _requireEligible(borrower, config, amount);
         uint256 collateralBefore = collateral.balanceOf(address(this));
@@ -222,6 +216,18 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
         // The router can settle another borrower's order in the same transaction.
         _writeLoan(Loan(bytes32(0), 0, LoanPhase.Idle));
+        activeOrderDigest = bytes32(0);
+    }
+
+    function _checkOrderSignature(bytes calldata callbackData)
+        private
+        returns (bytes32 ruleId, GPv2Order.Data memory order)
+    {
+        bytes memory signature;
+        (ruleId, order, signature) = AaveProtectionSettlement.orderFromCallback(callbackData, handler);
+        bytes32 digest = GPv2Order.hash(order, composableCoW.domainSeparator());
+        require(super.isValidSignature(digest, signature) == this.isValidSignature.selector, InvalidLoan());
+        activeOrderDigest = digest;
     }
 
     /// @inheritdoc IAavePositionProtector
@@ -317,11 +323,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
     // Rule checks and registration
 
-    function _canQuote(Position memory position, PositionProtectionConfig storage config)
-        internal
-        view
-        returns (bool)
-    {
+    function _canQuote(Position memory position, PositionProtectionConfig storage config) internal view returns (bool) {
         return position.debt != 0 && position.allowance >= config.cap && position.healthFactor > MIN_HEALTH_FACTOR
             && position.healthFactor <= config.triggerHF;
     }
@@ -410,9 +412,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         virtual
         returns (Position memory position);
 
-    function _repayDebt(address borrower, PositionProtectionConfig storage config, uint256 repayment)
-        internal
-        virtual;
+    function _repayDebt(address borrower, PositionProtectionConfig storage config, uint256 repayment) internal virtual;
 
     function _debtBalance(address borrower, PositionProtectionConfig storage config)
         internal
