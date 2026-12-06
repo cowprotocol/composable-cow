@@ -6,9 +6,27 @@ import {IERC20} from "cowprotocol/contracts/interfaces/IERC20.sol";
 import {Test} from "forge-std/Test.sol";
 
 import {IConditionalOrder} from "../../src/interfaces/IConditionalOrder.sol";
-import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol";
+import {AavePositionProtection, IAaveProtectionTrigger} from "../../src/types/AavePositionProtection.sol";
 
-contract AavePositionProtectionTest is Test {
+contract AavePositionProtectionTest is Test, IAaveProtectionTrigger {
+    uint256 private healthFactor = 1.2 ether;
+
+    function isOrderEligible(GPv2Order.Data calldata) external view override returns (bool) {
+        return healthFactor > 1 ether && healthFactor <= 1.2 ether;
+    }
+
+    function test_validQuoteWaitsAboveTriggerAndIsReturnedAtTrigger() external {
+        bytes memory quote = abi.encode(_quote());
+        healthFactor = 1.21 ether;
+        vm.expectRevert(
+            abi.encodeWithSelector(IConditionalOrder.PollTryNextBlock.selector, "position outside protection trigger")
+        );
+        handler.getTradeableOrder(address(this), address(0), 0, "", quote);
+
+        healthFactor = 1.2 ether;
+        assertEq(handler.getTradeableOrder(address(this), address(0), 0, "", quote).receiver, address(this));
+    }
+
     AavePositionProtection private handler = new AavePositionProtection();
 
     function test_missingQuoteRequestsAnotherPoll() external {
