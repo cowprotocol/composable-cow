@@ -3,40 +3,40 @@ pragma solidity ^0.8.30;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
-/// @notice Registers position protection and uses a CoW trade to repay the borrower's debt.
+/// @notice Protects one borrower's position by repaying debt with a collateral sale.
 interface IAavePositionProtector {
-    /// @notice The assets and limits the borrower approves when setting up protection.
+    /// @notice The borrower's selected market and the policy for selling collateral.
     struct PositionProtectionConfig {
+        address market; // The V3 Pool or V4 Spoke holding the position.
         IERC20 collateralToken;
         uint64 triggerHF; // Start protection at or below this health factor, scaled by 1e18.
         IERC20 debtToken;
         uint64 targetHF; // Minimum health factor after repayment, scaled by 1e18.
-        uint192 cap; // Maximum collateral spent, including the loan fee, in token base units.
-        uint32 expiry; // Zero keeps protection active until cancellation or a successful fill.
-        uint16 maxPriceDiscountBps;
+        uint16 maxOraclePriceDiscountBps; // Largest discount from the oracle price allowed on actual spend.
     }
 
     /// @notice The position, token prices, and loan terms Watch Tower needs to size a trade.
     struct PositionQuoteData {
-        address borrower;
-        uint16 liquidationThresholdBps; // The threshold Aave will use after withdrawal.
+        bool active; // This setup can still be used.
+        bool canQuote; // The position, permissions and market allow a quote at this block.
+        uint16 collateralFactorBps; // The factor Aave will apply to the collateral after withdrawal.
         uint8 collateralDecimals;
         uint8 debtDecimals;
         address flashLender;
         PositionProtectionConfig config;
-        uint128 premiumBps;
-        uint256 healthFactor;
-        uint256 allowance;
+        uint128 flashLoanFeeBps;
+        uint256 allowance; // Lesser of the stored collateral cap and current withdrawal permission.
         uint256 collateralBalance;
         uint256 debtAmount;
-        uint256 collateralPrice;
-        uint256 debtPrice;
+        uint256 collateralOraclePrice;
+        uint256 debtOraclePrice;
         uint256 collateralDebitBuffer; // Extra collateral Aave may debit due to share rounding.
+        uint32 expiry; // Zero means the rule has no expiry.
     }
 
     /// @notice The registry and router must use the same settlement domain, with a configured vault relayer.
     error InvalidDeployment();
-    /// @notice Only the rule's borrower can cancel it.
+    /// @notice Only the borrower can enable or cancel protection.
     error BorrowerOnly();
     /// @notice The rule, its terms, or the requested order lifetime is invalid.
     error InvalidRule();
@@ -44,12 +44,12 @@ interface IAavePositionProtector {
     error UnsupportedPosition();
     /// @notice The account is outside the interval between liquidation and the configured trigger.
     error IneligibleHealthFactor(uint256 healthFactor);
-    /// @notice The borrower's collateral allowance must cover the configured cap.
+    /// @notice The borrower's live collateral allowance cannot cover the sale or collateral debit.
     error InsufficientCollateralAllowance();
+    /// @notice The measured collateral debit exceeded the borrower's rule cap.
+    error CollateralCapExceeded();
     /// @notice The router request, Aave callback, or settlement trade does not match the active loan.
     error InvalidLoan();
-    /// @notice The principal, principal plus premium, or measured collateral debit exceeds the cap.
-    error CollateralCapExceeded();
     /// @notice The Aave oracle returned a zero price for one of the two reserves.
     error InvalidOraclePrice();
     /// @notice The proceeds are below the rule's discounted oracle value for the measured collateral debit.
@@ -61,54 +61,35 @@ interface IAavePositionProtector {
     /// @notice The settlement or repayment moved an unexpected balance or left an allowance.
     error UnexpectedTokenMovement();
     /// @notice A CoW fill reduced the borrower's debt and satisfied the rule.
-    /// @param ruleId ID of the position protection rule that the fill used.
-    /// @param collateralSpent Measured position debit, in collateral base units.
+    /// @param setupId The setup consumed by this fill.
+    /// @param collateralSpent Measured collateral debit after resupply or a wallet refund, in collateral base units.
     /// @param finalHF Health factor after Aave collected the loan repayment, scaled by 1e18.
 
-    event ProtectionUsed(bytes32 indexed ruleId, uint256 collateralSpent, uint256 finalHF);
-
-    /// @notice Registers a single position protection rule for a borrower and its ComposableCoW order.
-    /// @param config The assets and limits the borrower grants for protection.
-    /// @return id The position protection rule ID, which includes the borrower and rule version.
-    function registerProtection(PositionProtectionConfig calldata config) external returns (bytes32 id);
+    event ProtectionUsed(bytes32 indexed setupId, uint256 collateralSpent, uint256 finalHF);
 
     /// @notice Cancels the borrower's position protection rule and removes its ComposableCoW order.
-    /// @param ruleId ID of the position protection rule to cancel.
-    function cancel(bytes32 ruleId) external;
+    function cancel() external;
 
     /// @notice Returns the balances, prices, and limits needed to size a repayment trade.
-    /// @param ruleId ID of the position protection rule to quote.
+    /// @param setupId The setup registered with ComposableCoW.
     /// @return inputs The position, market, and loan data at the block being read.
-    function quoteInputs(bytes32 ruleId) external view returns (PositionQuoteData memory inputs);
+    function quoteInputs(bytes32 setupId) external view returns (PositionQuoteData memory inputs);
 
     /// @notice Settles the CoW order after Aave sends the flash loan and sets aside the loan repayment.
-    /// @param asset Collateral token Aave lent.
+    /// @param asset Debt token Aave lent.
     /// @param amount Amount Aave lent before fees.
     /// @param premium Fee Aave charged for this loan.
     /// @param initiator Account that requested the loan from Aave.
-    /// @param data CoW settlement data to pass back to the flash-loan router.
+    /// @param data Authenticated loan context including the original router callback.
     /// @return accepted True when Aave can collect the loan and its fee.
     function executeOperation(address asset, uint256 amount, uint256 premium, address initiator, bytes calldata data)
         external
         returns (bool accepted);
 
     /// @notice Starts the Aave flash loan for the trade the router is settling.
-    /// @param lender Aave pool that lends the collateral.
-    /// @param token Collateral token to borrow.
-    /// @param amount Amount to borrow and sell in the CoW order.
+    /// @param lender Aave pool that lends the debt token.
+    /// @param token Debt token to borrow.
+    /// @param amount Principal to repay on behalf of the borrower.
     /// @param callbackData CoW settlement data forwarded by the flash-loan router.
-    function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData)
-        external;
-
-    /// @notice Checks the sale amount and order expiry against a position protection rule.
-    /// @param ruleId ID of the position protection rule carried by the order.
-    /// @param sellAmount Amount of collateral to sell.
-    /// @param validTo Last time the order may fill.
-    /// @param sender Caller forwarded by ComposableCoW, used to tell a preview from settlement.
-    /// @return sellToken Collateral token the order sells.
-    /// @return buyToken Debt token the order buys.
-    function validateOrder(bytes32 ruleId, uint256 sellAmount, uint32 validTo, address sender)
-        external
-        view
-        returns (address sellToken, address buyToken);
+    function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData) external;
 }

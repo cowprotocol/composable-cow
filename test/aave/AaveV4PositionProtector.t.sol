@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0
 pragma solidity ^0.8.30;
 
-import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IPool} from "aave-v3-origin/contracts/interfaces/IPool.sol";
 import {ReserveConfiguration} from "aave-v3-origin/contracts/protocol/libraries/configuration/ReserveConfiguration.sol";
 import {DataTypes} from "aave-v3-origin/contracts/protocol/libraries/types/DataTypes.sol";
@@ -10,10 +9,11 @@ import {IGiverPositionManager} from "aave-v4/src/position-manager/interfaces/IGi
 import {IPositionManagerBase} from "aave-v4/src/position-manager/interfaces/IPositionManagerBase.sol";
 import {ITakerPositionManager} from "aave-v4/src/position-manager/interfaces/ITakerPositionManager.sol";
 import {IPriceOracle} from "aave-v4/src/spoke/interfaces/IPriceOracle.sol";
-import {ISpoke, IHubBase} from "aave-v4/src/spoke/interfaces/ISpoke.sol";
+import {ISpoke, IHubBase, ReserveFlags} from "aave-v4/src/spoke/interfaces/ISpoke.sol";
+import {ReserveFlagsMap} from "aave-v4/src/spoke/libraries/ReserveFlagsMap.sol";
 
 import {ICowSettlement, FlashLoanRouter} from "../../lib/flash-loan-router/src/FlashLoanRouter.sol";
-import {AavePositionProtectionHandler} from "../../src/aave/AavePositionProtectionHandler.sol";
+import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol";
 import {AaveV4PositionProtector} from "../../src/aave/AaveV4PositionProtector.sol";
 import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
 import {ComposableCoW} from "../../src/ComposableCoW.sol";
@@ -25,14 +25,18 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
     uint256 private constant COLLATERAL = 0;
     uint256 private constant DEBT = 1;
     uint256 private constant OTHER_DEBT = 2;
-    uint64 private constant HEALTH_FACTOR = 1.1e18;
+    uint64 private constant TRIGGER_HF = 1.1e18;
+    uint64 private constant TARGET_HF = 1.5e18;
+    uint16 private constant MAX_ORACLE_PRICE_DISCOUNT_BPS = 200;
 
     address private borrower;
     address private spoke;
+    address private hub;
     address private giver;
     address private taker;
     address private lender;
     AaveV4PositionProtector private protector;
+    address private predictedProtector;
     bytes32 private ruleId;
 
     function setUp() public override {
@@ -42,132 +46,217 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
         giver = _mockAddress("giver");
         taker = _mockAddress("taker");
         lender = _mockAddress("lender");
-        address hub = _mockAddress("hub");
-        address collateral = makeAddr("collateral");
-        address debt = makeAddr("debt");
+        hub = _mockAddress("hub");
 
-        vm.mockCall(spoke, abi.encodeCall(ISpoke.isPositionManagerActive, (giver)), abi.encode(true));
-        vm.mockCall(spoke, abi.encodeCall(ISpoke.isPositionManagerActive, (taker)), abi.encode(true));
-        vm.mockCall(giver, abi.encodeCall(IPositionManagerBase.isSpokeRegistered, (spoke)), abi.encode(true));
-        vm.mockCall(taker, abi.encodeCall(IPositionManagerBase.isSpokeRegistered, (spoke)), abi.encode(true));
-        _mockReserve(hub, COLLATERAL, collateral, 18, 2000e8);
-        _mockReserve(hub, DEBT, debt, 6, 1e8);
-        _mockReserve(hub, OTHER_DEBT, makeAddr("other debt"), 8, 2e8);
+        _mockSpoke(spoke);
+        _mockReserve(spoke, COLLATERAL, makeAddr("collateral"), 18, 2000e8);
+        _mockReserve(spoke, DEBT, makeAddr("debt"), 6, 1e8);
 
-        uint256[] memory reserveIds = new uint256[](3);
-        reserveIds[0] = COLLATERAL;
-        reserveIds[1] = DEBT;
-        reserveIds[2] = OTHER_DEBT;
-        protector = new AaveV4PositionProtector(
-            new AavePositionProtectionHandler(),
-            new ComposableCoW(address(settlement)),
+        AavePositionProtection handler = new AavePositionProtection();
+        ComposableCoW registry = new ComposableCoW(address(settlement));
+        FlashLoanRouter router = new FlashLoanRouter(ICowSettlement(address(settlement)));
+        bytes32 salt = keccak256(abi.encode(borrower));
+        bytes memory initCode = abi.encodePacked(
+            type(AaveV4PositionProtector).creationCode,
+            abi.encode(handler, registry, lender, router, borrower, giver, taker)
+        );
+        predictedProtector = computeCreate2Address(salt, keccak256(initCode), address(this));
+        protector = new AaveV4PositionProtector{salt: salt}(
+            handler,
+            registry,
             IPool(lender),
-            new FlashLoanRouter(ICowSettlement(address(settlement))),
-            ISpoke(spoke),
+            router,
+            borrower,
             IGiverPositionManager(giver),
-            ITakerPositionManager(taker),
-            reserveIds
+            ITakerPositionManager(taker)
         );
 
         vm.mockCall(lender, abi.encodeCall(IPool.FLASHLOAN_PREMIUM_TOTAL, ()), abi.encode(5));
-        vm.mockCall(spoke, abi.encodeCall(ISpoke.ORACLE, ()), abi.encode(spoke));
-
-        ruleId = _register(borrower, COLLATERAL, DEBT, 1 ether, 1500e6);
-        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs(ruleId);
-        assertEq(inputs.flashLender, lender);
-        assertEq(inputs.collateralDebitBuffer, 2);
+        ruleId = _register(spoke, COLLATERAL, DEBT, 1 ether, 1500e6);
     }
 
-    function _register(address user, uint256 sellReserve, uint256 buyReserve, uint256 supplied, uint256 borrowed)
+    function _register(address market, uint256 sellReserve, uint256 buyReserve, uint256 supplied, uint256 borrowed)
         private
         returns (bytes32)
     {
-        ISpoke.Reserve memory collateral = ISpoke(spoke).getReserve(sellReserve);
-        address debt = ISpoke(spoke).getReserve(buyReserve).underlying;
-        uint192 cap = uint192(supplied / 10);
+        ISpoke.Reserve memory collateral = ISpoke(market).getReserve(sellReserve);
+        uint256 allowance = supplied / 10;
 
         ISpoke.UserAccountData memory account;
-        account.healthFactor = HEALTH_FACTOR;
+        account.healthFactor = TRIGGER_HF;
         account.activeCollateralCount = 1;
         account.borrowCount = 1;
         ISpoke.UserPosition memory position;
         position.suppliedShares = uint120(supplied);
-        vm.mockCall(spoke, abi.encodeCall(ISpoke.getUserAccountData, (user)), abi.encode(account));
-        vm.mockCall(spoke, abi.encodeCall(ISpoke.getUserReserveStatus, (sellReserve, user)), abi.encode(true, false));
-        vm.mockCall(spoke, abi.encodeCall(ISpoke.getUserReserveStatus, (buyReserve, user)), abi.encode(false, true));
-        vm.mockCall(spoke, abi.encodeCall(ISpoke.getUserPosition, (sellReserve, user)), abi.encode(position));
-        vm.mockCall(spoke, abi.encodeCall(ISpoke.getUserTotalDebt, (buyReserve, user)), abi.encode(borrowed));
-        vm.mockCall(spoke, abi.encodeCall(ISpoke.getUserSuppliedAssets, (sellReserve, user)), abi.encode(supplied));
-        vm.mockCall(spoke, abi.encodeCall(ISpoke.isPositionManager, (user, giver)), abi.encode(true));
-        vm.mockCall(spoke, abi.encodeCall(ISpoke.isPositionManager, (user, taker)), abi.encode(true));
+        vm.mockCall(market, abi.encodeCall(ISpoke.getUserAccountData, (borrower)), abi.encode(account));
+        vm.mockCall(
+            market, abi.encodeCall(ISpoke.getUserReserveStatus, (sellReserve, borrower)), abi.encode(true, false)
+        );
+        vm.mockCall(
+            market, abi.encodeCall(ISpoke.getUserReserveStatus, (buyReserve, borrower)), abi.encode(false, true)
+        );
+        vm.mockCall(market, abi.encodeCall(ISpoke.getUserPosition, (sellReserve, borrower)), abi.encode(position));
+        vm.mockCall(market, abi.encodeCall(ISpoke.getUserTotalDebt, (buyReserve, borrower)), abi.encode(borrowed));
+        vm.mockCall(market, abi.encodeCall(ISpoke.getUserSuppliedAssets, (sellReserve, borrower)), abi.encode(supplied));
+        vm.mockCall(market, abi.encodeCall(ISpoke.isPositionManager, (borrower, giver)), abi.encode(true));
+        vm.mockCall(market, abi.encodeCall(ISpoke.isPositionManager, (borrower, taker)), abi.encode(true));
         vm.mockCall(
             taker,
-            abi.encodeCall(ITakerPositionManager.withdrawAllowance, (spoke, sellReserve, user, address(protector))),
-            abi.encode(cap)
+            abi.encodeCall(
+                ITakerPositionManager.withdrawAllowance, (market, sellReserve, borrower, address(protector))
+            ),
+            abi.encode(allowance)
         );
 
         DataTypes.ReserveConfigurationMap memory configuration;
         configuration.setActive(true);
         configuration.setFlashLoanEnabled(true);
-        vm.mockCall(lender, abi.encodeCall(IPool.getConfiguration, (collateral.underlying)), abi.encode(configuration));
+        address debtAsset = ISpoke(market).getReserve(buyReserve).underlying;
+        vm.mockCall(lender, abi.encodeCall(IPool.getConfiguration, (debtAsset)), abi.encode(configuration));
         vm.mockCall(
             address(collateral.hub), abi.encodeCall(IHubBase.previewAddByShares, (collateral.assetId, 1)), abi.encode(2)
         );
 
-        vm.prank(user);
+        vm.prank(borrower);
+        return _enable(market, sellReserve, buyReserve);
+    }
+
+    function _enable(address market, uint256 sellReserve, uint256 buyReserve) private returns (bytes32) {
         return protector.registerProtection(
-            IAavePositionProtector.PositionProtectionConfig({
-                collateralToken: IERC20(collateral.underlying),
-                triggerHF: HEALTH_FACTOR,
-                debtToken: IERC20(debt),
-                targetHF: 1.2e18,
-                cap: cap,
-                expiry: uint32(block.timestamp + 1 hours),
-                maxPriceDiscountBps: 300
-            })
+            ISpoke(market), sellReserve, buyReserve, TRIGGER_HF, TARGET_HF, MAX_ORACLE_PRICE_DISCOUNT_BPS
         );
     }
 
-    function test_twoBorrowersChooseDifferentPairsOnOneProtector() external {
-        address otherBorrower = makeAddr("other borrower");
-        bytes32 otherRuleId = _register(otherBorrower, DEBT, OTHER_DEBT, 2000e6, 750e8);
-        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs(otherRuleId);
+    function test_switchSpokeAndPairKeepsBorrowersPredictedProtector() external {
+        assertEq(address(protector), predictedProtector);
+        assertEq(protector.borrower(), borrower);
+        vm.warp(block.timestamp + 1 days);
+        IAavePositionProtector.PositionQuoteData memory oldInputs = protector.quoteInputs(ruleId);
+        assertTrue(oldInputs.canQuote);
+        assertEq(oldInputs.config.market, spoke);
 
-        assertEq(inputs.borrower, otherBorrower);
+        vm.prank(borrower);
+        protector.cancel();
+        address nextSpoke = _mockAddress("second spoke");
+        _mockSpoke(nextSpoke);
+        _mockReserve(nextSpoke, DEBT, makeAddr("debt"), 6, 1e8);
+        _mockReserve(nextSpoke, OTHER_DEBT, makeAddr("other debt"), 8, 2e8);
+        bytes32 nextId = _register(nextSpoke, DEBT, OTHER_DEBT, 2000e6, 750e8);
+
+        assertTrue(nextId != ruleId);
+        assertFalse(protector.quoteInputs(ruleId).active);
+        assertEq(address(protector), predictedProtector);
+
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs(nextId);
+        assertTrue(inputs.active);
+        assertTrue(inputs.canQuote);
+        assertEq(inputs.config.market, nextSpoke);
+        assertEq(address(inputs.config.collateralToken), makeAddr("debt"));
+        assertEq(address(inputs.config.debtToken), makeAddr("other debt"));
         assertEq(inputs.flashLender, lender);
+        assertEq(inputs.flashLoanFeeBps, 5);
         assertEq(inputs.debtAmount, 750e8);
         assertEq(inputs.collateralBalance, 2000e6);
-        assertEq(inputs.collateralPrice, 1e8);
-        assertEq(inputs.debtPrice, 2e8);
+        assertEq(inputs.allowance, 200e6);
+        assertEq(inputs.collateralDebitBuffer, 2);
+        assertEq(inputs.collateralOraclePrice, 1e8);
+        assertEq(inputs.debtOraclePrice, 2e8);
         assertEq(inputs.collateralDecimals, 6);
         assertEq(inputs.debtDecimals, 8);
-        assertEq(protector.quoteInputs(ruleId).borrower, borrower);
+    }
+
+    function test_onlyBorrowerCanCancelOrEnable() external {
+        vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
+        protector.cancel();
+
+        vm.prank(borrower);
+        protector.cancel();
+
+        vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
+        _enable(spoke, COLLATERAL, DEBT);
+    }
+
+    function test_onlyOneSetupCanBeActive() external {
+        vm.expectRevert(IAavePositionProtector.InvalidRule.selector);
+        vm.prank(borrower);
+        _enable(spoke, COLLATERAL, DEBT);
+    }
+
+    function test_allowanceIncreaseDoesNotIncreaseRegisteredCap() external {
+        uint256 registeredCap = protector.quoteInputs(ruleId).allowance;
+        _setWithdrawalAllowance(2 * registeredCap);
+        assertEq(protector.quoteInputs(ruleId).allowance, registeredCap);
+        _setWithdrawalAllowance(registeredCap / 2);
+        assertEq(protector.quoteInputs(ruleId).allowance, registeredCap / 2);
+    }
+
+    function test_explicitCapAndExpiry() external {
+        vm.startPrank(borrower);
+        protector.cancel();
+        uint32 expiry = uint32(block.timestamp + 2 hours);
+        ruleId = protector.registerProtection(
+            ISpoke(spoke), COLLATERAL, DEBT, TRIGGER_HF, TARGET_HF, MAX_ORACLE_PRICE_DISCOUNT_BPS, 0.05 ether, expiry
+        );
+        vm.stopPrank();
+        assertEq(protector.quoteInputs(ruleId).allowance, 0.05 ether);
+        assertEq(protector.quoteInputs(ruleId).expiry, expiry);
+        vm.warp(expiry + 1);
+        assertFalse(protector.quoteInputs(ruleId).active);
+        vm.prank(borrower);
+        bytes32 replacement = _enable(spoke, COLLATERAL, DEBT);
+        assertTrue(protector.quoteInputs(replacement).active);
+        assertFalse(protector.quoteInputs(ruleId).active);
+    }
+
+    function test_rejectsCapAboveApprovalAtRegistration() external {
+        vm.startPrank(borrower);
+        protector.cancel();
+        vm.expectRevert(IAavePositionProtector.InsufficientCollateralAllowance.selector);
+        protector.registerProtection(
+            ISpoke(spoke), COLLATERAL, DEBT, TRIGGER_HF, TARGET_HF, MAX_ORACLE_PRICE_DISCOUNT_BPS, 0.11 ether, 0
+        );
+        vm.stopPrank();
+    }
+
+    function _setWithdrawalAllowance(uint256 amount) private {
+        vm.mockCall(
+            taker,
+            abi.encodeCall(ITakerPositionManager.withdrawAllowance, (spoke, COLLATERAL, borrower, address(protector))),
+            abi.encode(amount)
+        );
+    }
+
+    function test_registerRejectsUnregisteredSpoke() external {
+        vm.prank(borrower);
+        protector.cancel();
+        vm.mockCall(taker, abi.encodeCall(IPositionManagerBase.isSpokeRegistered, (spoke)), abi.encode(false));
+        vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
+        vm.prank(borrower);
+        _enable(spoke, COLLATERAL, DEBT);
     }
 
     function test_registerRejectsUnlistedCollateral() external {
-        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs(ruleId).config;
         vm.prank(borrower);
-        protector.cancel(ruleId);
-
-        config.collateralToken = IERC20(makeAddr("unlisted collateral"));
+        protector.cancel();
+        _mockReserve(spoke, OTHER_DEBT, address(0), 18, 0);
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
         vm.prank(borrower);
-        protector.registerProtection(config);
+        _enable(spoke, OTHER_DEBT, DEBT);
     }
 
     function testFuzz_quoteUnavailableWhenPermissionOrMarketChanges(uint8 cause) external {
-        cause = uint8(bound(cause, 0, 3));
+        cause = uint8(bound(cause, 0, 5));
         if (cause == 0) {
             vm.mockCall(taker, abi.encodeCall(IPositionManagerBase.isSpokeRegistered, (spoke)), abi.encode(false));
         } else if (cause == 1) {
             vm.mockCall(spoke, abi.encodeCall(ISpoke.isPositionManager, (borrower, taker)), abi.encode(false));
         } else if (cause == 2) {
             vm.mockCall(
-                makeAddr("hub"),
+                hub,
                 abi.encodeCall(IHub.getSpokeConfig, (COLLATERAL, spoke)),
                 abi.encode(IHub.SpokeConfig(0, 0, 0, true, true))
             );
-        } else {
+        } else if (cause == 3) {
             ISpoke.UserPosition memory position;
             position.suppliedShares = 1 ether;
             position.dynamicConfigKey = 1;
@@ -177,8 +266,51 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
                 abi.encodeCall(ISpoke.getDynamicReserveConfig, (COLLATERAL, 1)),
                 abi.encode(ISpoke.DynamicReserveConfig(0, 0, 0))
             );
+        } else if (cause == 4) {
+            vm.mockCall(spoke, abi.encodeCall(ISpoke.isPositionManager, (borrower, giver)), abi.encode(false));
+        } else {
+            vm.mockCall(
+                taker,
+                abi.encodeCall(
+                    ITakerPositionManager.withdrawAllowance, (spoke, COLLATERAL, borrower, address(protector))
+                ),
+                abi.encode(0)
+            );
         }
-        assertEq(protector.quoteInputs(ruleId).flashLender, address(0));
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs(ruleId);
+        assertTrue(inputs.active);
+        assertFalse(inputs.canQuote);
+    }
+
+    function test_frozenDebtCanBeRepaidButFrozenCollateralCannotBeResupplied() external {
+        _freeze(DEBT);
+        assertTrue(protector.quoteInputs(ruleId).canQuote);
+        _freeze(COLLATERAL);
+        assertFalse(protector.quoteInputs(ruleId).canQuote);
+    }
+
+    function test_zeroAddCapsAllowRepaymentAndWithdrawal() external {
+        vm.mockCall(
+            hub,
+            abi.encodeCall(IHub.getSpokeConfig, (COLLATERAL, spoke)),
+            abi.encode(IHub.SpokeConfig(1, 0, 0, true, false))
+        );
+        vm.mockCall(
+            hub, abi.encodeCall(IHub.getSpokeConfig, (DEBT, spoke)), abi.encode(IHub.SpokeConfig(0, 0, 0, true, false))
+        );
+        assertTrue(protector.quoteInputs(ruleId).canQuote);
+        vm.mockCall(
+            hub,
+            abi.encodeCall(IHub.getSpokeConfig, (COLLATERAL, spoke)),
+            abi.encode(IHub.SpokeConfig(0, 0, 0, true, false))
+        );
+        assertTrue(protector.quoteInputs(ruleId).canQuote);
+    }
+
+    function _freeze(uint256 id) private {
+        ISpoke.Reserve memory reserve = ISpoke(spoke).getReserve(id);
+        reserve.flags = ReserveFlags.wrap(ReserveFlags.unwrap(reserve.flags) | ReserveFlagsMap.FROZEN_MASK);
+        vm.mockCall(spoke, abi.encodeCall(ISpoke.getReserve, (id)), abi.encode(reserve));
     }
 
     function _mockAddress(string memory label) private returns (address target) {
@@ -186,21 +318,31 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
         vm.etch(target, hex"00");
     }
 
-    function _mockReserve(address hub, uint256 id, address asset, uint8 decimals, uint256 price) private {
+    function _mockSpoke(address market) private {
+        vm.mockCall(market, abi.encodeCall(ISpoke.isPositionManagerActive, (giver)), abi.encode(true));
+        vm.mockCall(market, abi.encodeCall(ISpoke.isPositionManagerActive, (taker)), abi.encode(true));
+        vm.mockCall(giver, abi.encodeCall(IPositionManagerBase.isSpokeRegistered, (market)), abi.encode(true));
+        vm.mockCall(taker, abi.encodeCall(IPositionManagerBase.isSpokeRegistered, (market)), abi.encode(true));
+        vm.mockCall(market, abi.encodeCall(ISpoke.ORACLE, ()), abi.encode(market));
+    }
+
+    function _mockReserve(address market, uint256 id, address asset, uint8 decimals, uint256 price) private {
         ISpoke.Reserve memory reserve;
         reserve.underlying = asset;
         reserve.hub = IHubBase(hub);
         reserve.assetId = uint16(id);
         reserve.decimals = decimals;
-        vm.mockCall(spoke, abi.encodeCall(ISpoke.getReserve, (id)), abi.encode(reserve));
+        vm.mockCall(market, abi.encodeCall(ISpoke.getReserve, (id)), abi.encode(reserve));
         vm.mockCall(
-            spoke,
+            market,
             abi.encodeCall(ISpoke.getDynamicReserveConfig, (id, 0)),
             abi.encode(ISpoke.DynamicReserveConfig(8250, 0, 0))
         );
-        vm.mockCall(spoke, abi.encodeCall(IPriceOracle.getReservePrice, (id)), abi.encode(price));
+        vm.mockCall(market, abi.encodeCall(IPriceOracle.getReservePrice, (id)), abi.encode(price));
         vm.mockCall(
-            hub, abi.encodeCall(IHub.getSpokeConfig, (id, spoke)), abi.encode(IHub.SpokeConfig(0, 0, 0, true, false))
+            hub,
+            abi.encodeCall(IHub.getSpokeConfig, (id, market)),
+            abi.encode(IHub.SpokeConfig(type(uint40).max, 0, 0, true, false))
         );
     }
 }
