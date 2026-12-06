@@ -2,7 +2,6 @@
 pragma solidity ^0.8.30;
 
 import {IAavePositionProtector} from "../aave/interfaces/IAavePositionProtector.sol";
-import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 import {GPv2Order} from "cowprotocol/contracts/libraries/GPv2Order.sol";
 import {IERC20} from "cowprotocol/contracts/interfaces/IERC20.sol";
 
@@ -13,13 +12,18 @@ import {IConditionalOrder, IConditionalOrderGenerator} from "../interfaces/ICond
 contract AavePositionProtection is BaseConditionalOrder {
     /// @notice The amounts, order metadata, and expiry supplied with a repayment quote.
     struct Quote {
+        /// @notice Collateral token the Protector may sell.
         IERC20 sellToken;
+        /// @notice Debt token the order must buy.
         IERC20 buyToken;
+        /// @notice Maximum collateral the order may sell, including fees, in token base units.
         uint256 sellAmount;
+        /// @notice Debt token amount the order must buy in full, in token base units.
         uint256 buyAmount;
-        string appDataSuffix; // Exact JSON bytes after the loan principal tag in appData.
+        /// @notice Hash of the app data document submitted to the Orderbook.
+        bytes32 appData;
+        /// @notice Unix timestamp when the CoW order expires.
         uint32 validTo;
-        uint256 loanPrincipal; // Debt tokens to borrow and repay on behalf of the borrower.
     }
 
     /// @inheritdoc IConditionalOrderGenerator
@@ -34,23 +38,12 @@ contract AavePositionProtection is BaseConditionalOrder {
         Quote memory quote = abi.decode(offchainInput, (Quote));
         require(
             address(quote.sellToken) != address(0) && address(quote.buyToken) != address(0)
-                && quote.sellToken != quote.buyToken && quote.sellAmount != 0 && quote.loanPrincipal != 0
-                && quote.buyAmount >= quote.loanPrincipal,
+                && quote.sellToken != quote.buyToken && quote.sellAmount != 0 && quote.buyAmount != 0,
             IConditionalOrder.OrderNotValid("invalid repayment quote")
         );
         require(
             IAavePositionProtector(owner).isOrderEligible(quote.sellAmount, keccak256(offchainInput)),
             IConditionalOrder.PollTryNextBlock("position or sell limit ineligible")
-        );
-
-        // The signed order commits to the loan principal even if Aave's fee changes after quoting.
-        bytes32 appData = keccak256(
-            abi.encodePacked(
-                '{"metadata":{"utm":{"utmContent":"aave-loan-',
-                Strings.toString(quote.loanPrincipal),
-                '"',
-                quote.appDataSuffix
-            )
         );
 
         order = GPv2Order.Data({
@@ -60,7 +53,7 @@ contract AavePositionProtection is BaseConditionalOrder {
             sellAmount: quote.sellAmount,
             buyAmount: quote.buyAmount,
             validTo: quote.validTo,
-            appData: appData,
+            appData: quote.appData,
             feeAmount: 0, // Watchtower includes the CoW fee in sellAmount.
             kind: GPv2Order.KIND_BUY,
             partiallyFillable: false,
