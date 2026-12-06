@@ -5,6 +5,9 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 /// @notice Protects one borrower's position by repaying debt with a collateral sale.
 interface IAavePositionProtector {
+    /// @notice Checks the sell limit against the registered cap and the position against its HF trigger. During settlement, verifies the authorized quote.
+    function isOrderEligible(uint256 sellLimit, bytes32 quoteHash) external view returns (bool);
+
     /// @notice The borrower's selected market and the policy for selling collateral.
     struct PositionProtectionConfig {
         address market; // The V3 Pool or V4 Spoke holding the position.
@@ -71,10 +74,6 @@ interface IAavePositionProtector {
     /// @notice Cancels the borrower's position protection rule and removes its ComposableCoW order.
     /// @dev Re-enabling can authorize an unfilled, unexpired order that meets the new settings.
     function cancel() external;
-
-    /// @notice Returns the balances, prices, and limits needed to size a repayment trade.
-    /// @return inputs The position, market, and loan data at the block being read.
-    function quoteInputs() external view returns (PositionQuoteData memory inputs);
 
     /// @notice Settles the CoW order after Aave sends the flash loan and sets aside the loan repayment.
     /// @param asset Debt token Aave lent.

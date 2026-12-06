@@ -19,11 +19,6 @@ import {GPv2Signing} from "cowprotocol/contracts/mixins/GPv2Signing.sol";
 import {ICowSettlement} from "../../lib/flash-loan-router/src/interface/ICowSettlement.sol";
 import {Loan} from "../../lib/flash-loan-router/src/library/Loan.sol";
 
-interface IAaveProtectionTrigger {
-    /// @notice Whether the position can be protected or this exact order is already settling.
-    function isOrderEligible(GPv2Order.Data calldata order) external view returns (bool);
-}
-
 /// @notice Builds a full-fill buy order for the debt token needed to repay a flash loan.
 contract AavePositionProtection is BaseConditionalOrder {
     struct PortfolioValues {
@@ -131,10 +126,10 @@ contract AavePositionProtection is BaseConditionalOrder {
     }
 
     /// @notice Verifies the calling Protector's order in the router packet before it takes the loan.
-    function orderFromCallback(bytes calldata callbackData)
+    function verifyCallbackOrder(bytes calldata callbackData)
         external
         view
-        returns (GPv2Order.Data memory order, bytes memory uid, uint256 loanPrincipal)
+        returns (GPv2Order.Data memory order, bytes memory uid, uint256 loanPrincipal, bytes32 quoteHash)
     {
         bytes memory signature = _orderSignature(callbackData, msg.sender);
         ComposableCoW.PayloadStruct memory payload;
@@ -145,7 +140,7 @@ contract AavePositionProtection is BaseConditionalOrder {
         require(protector.isValidSignature(digest, signature) == protector.isValidSignature.selector);
         uid = new bytes(GPv2Order.UID_LENGTH);
         GPv2Order.packOrderUidParams(uid, digest, msg.sender, order.validTo);
-        return (order, uid, abi.decode(payload.offchainInput, (Quote)).loanPrincipal);
+        return (order, uid, abi.decode(payload.offchainInput, (Quote)).loanPrincipal, keccak256(payload.offchainInput));
     }
 
     /// @dev The router forwards a loan count, settlement calldata, and any remaining loan records.
@@ -195,6 +190,10 @@ contract AavePositionProtection is BaseConditionalOrder {
                 && quote.buyAmount >= quote.loanPrincipal,
             IConditionalOrder.OrderNotValid("invalid repayment quote")
         );
+        require(
+            IAavePositionProtector(owner).isOrderEligible(quote.sellAmount, keccak256(offchainInput)),
+            IConditionalOrder.PollTryNextBlock("position or sell limit ineligible")
+        );
 
         // The signed order commits to the loan principal even if Aave's fee changes after quoting.
         bytes32 appData = keccak256(
@@ -220,8 +219,5 @@ contract AavePositionProtection is BaseConditionalOrder {
             sellTokenBalance: GPv2Order.BALANCE_ERC20,
             buyTokenBalance: GPv2Order.BALANCE_ERC20
         });
-        if (!IAaveProtectionTrigger(owner).isOrderEligible(order)) {
-            revert IConditionalOrder.PollTryNextBlock("position outside protection trigger");
-        }
     }
 }

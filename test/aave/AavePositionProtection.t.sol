@@ -6,20 +6,20 @@ import {IERC20} from "cowprotocol/contracts/interfaces/IERC20.sol";
 import {Test} from "forge-std/Test.sol";
 
 import {IConditionalOrder} from "../../src/interfaces/IConditionalOrder.sol";
-import {AavePositionProtection, IAaveProtectionTrigger} from "../../src/types/AavePositionProtection.sol";
+import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol";
 
-contract AavePositionProtectionTest is Test, IAaveProtectionTrigger {
+contract AavePositionProtectionTest is Test {
     uint256 private healthFactor = 1.2 ether;
 
-    function isOrderEligible(GPv2Order.Data calldata) external view override returns (bool) {
-        return healthFactor > 1 ether && healthFactor <= 1.2 ether;
+    function isOrderEligible(uint256 sellLimit, bytes32) external view returns (bool) {
+        return sellLimit <= 1 ether && healthFactor > 1 ether && healthFactor <= 1.2 ether;
     }
 
     function test_validQuoteWaitsAboveTriggerAndIsReturnedAtTrigger() external {
         bytes memory quote = abi.encode(_quote());
         healthFactor = 1.21 ether;
         vm.expectRevert(
-            abi.encodeWithSelector(IConditionalOrder.PollTryNextBlock.selector, "position outside protection trigger")
+            abi.encodeWithSelector(IConditionalOrder.PollTryNextBlock.selector, "position or sell limit ineligible")
         );
         handler.getTradeableOrder(address(this), address(0), 0, "", quote);
 
@@ -32,6 +32,22 @@ contract AavePositionProtectionTest is Test, IAaveProtectionTrigger {
     function test_missingQuoteRequestsAnotherPoll() external {
         vm.expectRevert(abi.encodeWithSelector(IConditionalOrder.PollTryNextBlock.selector, "repayment quote required"));
         handler.getTradeableOrder(address(this), address(0), 0, "", "");
+    }
+
+    function test_validatesQuoteBeforeCheckingEligibility() external {
+        healthFactor = 1.21 ether;
+        AavePositionProtection.Quote memory q = _quote();
+        q.sellAmount = 0;
+        _expectInvalid(q);
+    }
+
+    function test_rejectsQuotedSaleAboveCapAtTrigger() external {
+        AavePositionProtection.Quote memory q = _quote();
+        q.sellAmount = 1 ether + 1;
+        vm.expectRevert(
+            abi.encodeWithSelector(IConditionalOrder.PollTryNextBlock.selector, "position or sell limit ineligible")
+        );
+        handler.getTradeableOrder(address(this), address(0), 0, "", abi.encode(q));
     }
 
     function test_rejectsMalformedQuote() external {

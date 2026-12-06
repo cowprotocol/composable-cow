@@ -80,6 +80,14 @@ contract AaveV4DebtFirstForkTest is Test {
         _;
     }
 
+    function _quoteInputs() private view returns (IAavePositionProtector.PositionQuoteData memory inputs) {
+        (inputs,,,,,,) = protector.quoteInputsV4();
+    }
+
+    function _triggered() private view returns (bool triggered) {
+        (,,, triggered,,,) = protector.quoteInputsV4();
+    }
+
     function setUp() public {
         string memory rpc = vm.envOr("AAVE_V4_FORK_RPC", string(""));
         if (bytes(rpc).length == 0) return;
@@ -119,7 +127,7 @@ contract AaveV4DebtFirstForkTest is Test {
         _enable(1.5 ether, 200);
         _run(saved, PRINCIPAL, 0.034 ether, true);
         assertEq(SETTLEMENT.filledAmount(saved.uid), BUY);
-        assertFalse(protector.quoteInputs().active);
+        assertFalse(_quoteInputs().active);
         vm.expectRevert(IAavePositionProtector.InvalidRule.selector);
         _run(saved, PRINCIPAL, 0.034 ether, true);
     }
@@ -132,26 +140,31 @@ contract AaveV4DebtFirstForkTest is Test {
         protector.registerProtection(SPOKE, 0, 7, 1.1 ether, 1.5 ether, 200, uint192(SELL_LIMIT - 1), 0);
         vm.stopPrank();
 
-        vm.expectRevert(IAavePositionProtector.InvalidRule.selector);
+        vm.expectRevert(
+            abi.encodeWithSelector(IConditionalOrder.PollTryNextBlock.selector, "position or sell limit ineligible")
+        );
         _run(saved, PRINCIPAL, 0.034 ether, true);
         assertEq(SETTLEMENT.filledAmount(saved.uid), 0);
-        assertTrue(protector.quoteInputs().active);
+        assertTrue(_quoteInputs().active);
     }
 
     function test_onlyTheAuthorizedOrderRemainsEligibleDuringSettlement() external onFork {
         _enable(1.5 ether, 200);
         Fill memory fill = _preview();
-        preSettlementCall = abi.encodeCall(this.checkEligibilityDuringSettlement, (fill.order));
+        (, ComposableCoW.PayloadStruct memory payload) =
+            abi.decode(fill.signature, (GPv2Order.Data, ComposableCoW.PayloadStruct));
+        preSettlementCall = abi.encodeCall(this.checkEligibilityDuringSettlement, (payload.offchainInput));
         _run(fill, PRINCIPAL, 0.034 ether, true);
         assertEq(SETTLEMENT.filledAmount(fill.uid), BUY);
     }
 
-    function checkEligibilityDuringSettlement(GPv2Order.Data memory order) external view {
+    function checkEligibilityDuringSettlement(bytes calldata quote) external view {
         require(msg.sender == address(SETTLEMENT));
         require(SPOKE.getUserAccountData(borrower).healthFactor > 1.1 ether, "repayment must clear the trigger");
-        require(protector.isOrderEligible(order), "authorized order");
-        ++order.validTo;
-        require(!protector.isOrderEligible(order), "different order");
+        require(protector.isOrderEligible(SELL_LIMIT, keccak256(quote)), "authorized order");
+        AavePositionProtection.Quote memory changed = abi.decode(quote, (AavePositionProtection.Quote));
+        ++changed.validTo;
+        require(!protector.isOrderEligible(SELL_LIMIT, keccak256(abi.encode(changed))), "different order");
     }
 
     function test_FullBuyWithPriceImprovement() external onFork {
@@ -197,8 +210,8 @@ contract AaveV4DebtFirstForkTest is Test {
     function test_ZeroAddCapRefundsWalletAndProtectsPosition() external onFork {
         _enable(1.5 ether, 200);
         _disableCollateralDeposits();
-        assertTrue(protector.quoteInputs().canQuote);
-        assertTrue(protector.protectionTriggered());
+        assertTrue(_quoteInputs().canQuote);
+        assertTrue(_triggered());
         Fill memory fill = _preview();
         uint256 debt = SPOKE.getUserTotalDebt(7, borrower);
         uint256 balance = WETH.balanceOf(borrower);
@@ -207,8 +220,8 @@ contract AaveV4DebtFirstForkTest is Test {
         assertEq(SETTLEMENT.filledAmount(fill.uid), BUY);
         assertLt(SPOKE.getUserTotalDebt(7, borrower), debt);
         assertGe(SPOKE.getUserAccountData(borrower).healthFactor, 1.5 ether);
-        assertFalse(protector.quoteInputs().active);
-        assertFalse(protector.protectionTriggered());
+        assertFalse(_quoteInputs().active);
+        assertFalse(_triggered());
         _assertBalancesAndAllowances(0);
     }
 
@@ -313,7 +326,7 @@ contract AaveV4DebtFirstForkTest is Test {
 
     function _enable(uint64 target, uint16 discount) private {
         vm.prank(borrower);
-        protector.registerProtection(SPOKE, 0, 7, 1.1 ether, target, discount);
+        protector.registerProtection(SPOKE, 0, 7, 1.1 ether, target, discount, 0.037 ether, 0);
         uint256 initialHF = SPOKE.getUserAccountData(borrower).healthFactor;
         assertGt(initialHF, 1 ether);
         assertLe(initialHF, 1.1 ether);
@@ -340,7 +353,7 @@ contract AaveV4DebtFirstForkTest is Test {
         assertEq(account.activeCollateralCount, 2);
         assertEq(account.borrowCount, 2);
         assertLe(account.healthFactor, 1.2 ether);
-        assertFalse(protector.quoteInputs().canQuote);
+        assertTrue(_quoteInputs().canQuote);
     }
 
     function _logPortfolio() private {
@@ -378,7 +391,7 @@ contract AaveV4DebtFirstForkTest is Test {
         SPOKE.repay(13, 5 ether, borrower);
         vm.stopPrank();
         assertGt(SPOKE.getUserAccountData(borrower).healthFactor, 1.2 ether);
-        assertFalse(protector.protectionTriggered());
+        assertFalse(_triggered());
         assertTrue(cheats.revertToState(snapshot));
 
         // Provide the extra buy-side liquidity required by this larger fork fixture.
@@ -568,10 +581,10 @@ contract AaveV4DebtFirstForkTest is Test {
         SPOKE.supply(7, 1e6, borrower);
         TAKER.approveWithdraw(address(SPOKE), 7, address(protector), 1e6);
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
-        protector.registerProtection(SPOKE, 7, 13, 1.2 ether, 1.4 ether, 200);
+        protector.registerProtection(SPOKE, 7, 13, 1.2 ether, 1.4 ether, 200, 1e6, 0);
         // This position owes both USDC and GHO, but has never borrowed USDT.
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
-        protector.registerProtection(SPOKE, 0, 8, 1.2 ether, 1.4 ether, 200);
+        protector.registerProtection(SPOKE, 0, 8, 1.2 ether, 1.4 ether, 200, 0.001 ether, 0);
         vm.stopPrank();
     }
 

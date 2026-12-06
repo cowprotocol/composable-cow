@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0
 pragma solidity ^0.8.30;
 
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {IPool} from "aave-v3-origin/contracts/interfaces/IPool.sol";
@@ -45,20 +46,6 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         taker = taker_;
     }
 
-    /// @notice Protects the position up to its current withdrawal allowance until cancelled or filled.
-    function registerProtection(
-        ISpoke spoke,
-        uint256 collateralId,
-        uint256 debtId,
-        uint64 triggerHF,
-        uint64 targetHF,
-        uint16 maxOraclePriceDiscountBps
-    ) external {
-        _enableProtection(
-            spoke, collateralId, debtId, triggerHF, targetHF, maxOraclePriceDiscountBps, type(uint256).max, 0
-        );
-    }
-
     /// @notice Enables protection with a fixed collateral cap and optional expiry (zero means no expiry).
     function registerProtection(
         ISpoke spoke,
@@ -70,19 +57,6 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         uint192 cap,
         uint32 expiry
     ) external {
-        _enableProtection(spoke, collateralId, debtId, triggerHF, targetHF, maxOraclePriceDiscountBps, cap, expiry);
-    }
-
-    function _enableProtection(
-        ISpoke spoke,
-        uint256 collateralId,
-        uint256 debtId,
-        uint64 triggerHF,
-        uint64 targetHF,
-        uint16 maxOraclePriceDiscountBps,
-        uint256 cap,
-        uint32 expiry
-    ) private {
         IERC20 collateral = IERC20(_reserve(spoke, collateralId).underlying);
         IERC20 debt = IERC20(_reserve(spoke, debtId).underlying);
         require(
@@ -92,23 +66,12 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
 
         collateralReserveId = collateralId;
         debtReserveId = debtId;
-        uint256 allowance = _withdrawAllowance(address(spoke));
-        if (cap == type(uint256).max) cap = allowance > type(uint192).max ? type(uint192).max : allowance;
-        require(cap <= allowance, InsufficientCollateralAllowance());
+        require(cap <= _withdrawAllowance(address(spoke)), InsufficientCollateralAllowance());
         _registerProtection(
             PositionProtectionConfig(address(spoke), collateral, triggerHF, debt, targetHF, maxOraclePriceDiscountBps),
-            uint192(cap),
+            cap,
             expiry
         );
-    }
-
-    /// @notice Legacy pair-only planners may quote only positions they understand.
-    function quoteInputs() public view override returns (PositionQuoteData memory inputs) {
-        inputs = super.quoteInputs();
-        if (inputs.canQuote) {
-            ISpoke.UserAccountData memory account = ISpoke(inputs.config.market).getUserAccountData(borrower);
-            inputs.canQuote = account.activeCollateralCount == 1 && account.borrowCount == 1;
-        }
     }
 
     /// @notice Quote the chosen pair with the remaining portfolio expressed in eight-decimal oracle value.
@@ -126,14 +89,9 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
             uint256 collateralLiquidity
         )
     {
-        inputs = super.quoteInputs();
-        if (!inputs.active) return (inputs, 0, 0, false, borrower, 0, 0);
+        (inputs, triggered) = _quoteInputs();
+        if (!inputs.canQuote) return (inputs, 0, 0, triggered, borrower, 0, 0);
         ISpoke spoke = ISpoke(inputs.config.market);
-        if (!inputs.canQuote) {
-            return (
-                inputs, 0, 0, spoke.getUserAccountData(borrower).healthFactor <= inputs.config.triggerHF, borrower, 0, 0
-            );
-        }
         AavePositionProtection.PortfolioValues memory values = AavePositionProtection(address(handler))
             .otherPositionValues(spoke, borrower, collateralReserveId, debtReserveId, inputs.allowance);
         inputs.canQuote = values.canWithdraw;
@@ -141,7 +99,7 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
             inputs,
             values.otherAdjustedCollateral,
             values.otherDebt,
-            true,
+            triggered,
             borrower,
             values.debtRoundingBuffer,
             values.collateralLiquidity
@@ -187,7 +145,7 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
             !_canOperateReserve(spoke, reserve, true)
                 || !_canOperateReserve(spoke, _reserve(spoke, debtReserveId), false)
         ) return p;
-        if (!_flashLoanAvailable(flashLender.getConfiguration(address(config.debtToken)))) return p;
+        if (!_isFlashLoanEnabled(flashLender.getConfiguration(address(config.debtToken)))) return p;
         p.debt = _debtBalance(config);
         p.allowance = _withdrawAllowance(config.market);
 
@@ -232,13 +190,10 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
     }
 
     /// @inheritdoc BaseAavePositionProtector
-    function _repaymentSpender(PositionProtectionConfig storage) internal view override returns (address) {
-        return address(giver);
-    }
-
-    /// @inheritdoc BaseAavePositionProtector
     function _repayDebt(PositionProtectionConfig storage config, uint256 repayment) internal override {
+        config.debtToken.forceApprove(address(giver), repayment);
         giver.repayOnBehalfOf(config.market, debtReserveId, repayment, borrower);
+        config.debtToken.forceApprove(address(giver), 0);
     }
 
     /// @inheritdoc BaseAavePositionProtector
@@ -277,8 +232,7 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         if (spent > allowance) revert InsufficientCollateralAllowance();
     }
 
-    /// @inheritdoc BaseAavePositionProtector
-    function _collateralBalance(PositionProtectionConfig storage config) internal view override returns (uint256) {
+    function _collateralBalance(PositionProtectionConfig storage config) internal view returns (uint256) {
         return ISpoke(config.market).getUserSuppliedAssets(collateralReserveId, borrower);
     }
 
@@ -286,10 +240,11 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
     function _restoreCollateral(PositionProtectionConfig storage config, uint256 amount)
         internal
         override
-        returns (uint256 walletRefund)
+        returns (uint256 restored)
     {
         ISpoke.Reserve memory reserve = _reserve(ISpoke(config.market), collateralReserveId);
         IERC20 collateral = config.collateralToken;
+        uint256 suppliedBefore = _collateralBalance(config);
         if (reserve.hub.previewAddByAssets(reserve.assetId, amount) != 0) {
             collateral.forceApprove(address(giver), amount);
             try giver.supplyOnBehalfOf(config.market, collateralReserveId, amount, borrower) returns (
@@ -297,7 +252,8 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
             ) {
                 if (supplied != amount) revert UnexpectedTokenMovement();
                 collateral.forceApprove(address(giver), 0);
-                return 0;
+                uint256 credit = _collateralBalance(config) - suppliedBefore;
+                return Math.min(credit, amount);
             } catch (bytes memory reason) {
                 // The withdrawal normally frees capacity. A reduced add cap can still prevent a refund to the position.
                 if (bytes4(reason) != IHub.AddCapExceeded.selector) {
@@ -310,7 +266,11 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         }
         uint256 beforeRefund = collateral.balanceOf(borrower);
         collateral.safeTransfer(borrower, amount);
-        return collateral.balanceOf(borrower) - beforeRefund;
+        require(
+            collateral.balanceOf(borrower) - beforeRefund == amount && _collateralBalance(config) == suppliedBefore,
+            UnexpectedTokenMovement()
+        );
+        return amount;
     }
 
     function _withdrawAllowance(address spoke) private view returns (uint256) {
