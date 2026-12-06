@@ -36,27 +36,30 @@ interface IV3ForkCheats {
 /// @dev Set AAVE_V3_FORK_RPC to an archive endpoint to exercise the Ethereum V3 Core Pool.
 abstract contract AaveV3DebtFirstFixture is Test {
     using UserConfiguration for DataTypes.UserConfigurationMap;
+
     using ReserveConfiguration for DataTypes.ReserveConfigurationMap;
 
-    IPool internal POOL = IPool(0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2);
-    IPoolAddressesProviderRegistry internal PROVIDERS =
-        IPoolAddressesProviderRegistry(0xbaA999AC55EAce41CcAE355c77809e68Bb345170);
+    struct Fill {
+        /// @notice Full BUY order returned by the registered handler.
+        GPv2Order.Data order;
+        /// @notice ERC-1271 signature payload for the Protector and this order.
+        bytes signature;
+        /// @notice CoW order UID used to verify the fill in Settlement.
+        bytes uid;
+    }
+
     GPv2Settlement internal constant SETTLEMENT = GPv2Settlement(payable(0x9008D19f58AAbD9eD0D60971565AA8510560ab41));
     IFlashLoanRouter internal constant ROUTER = IFlashLoanRouter(0x9da8B48441583a2b93e2eF8213aAD0EC0b392C69);
     ComposableCoW internal constant REGISTRY = ComposableCoW(0xfdaFc9d1902f4e0b84f65F49f244b32b31013b74);
+    uint256 internal constant VARIABLE = uint256(DataTypes.InterestRateMode.VARIABLE);
+    IPool internal POOL = IPool(0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2);
+    IPoolAddressesProviderRegistry internal PROVIDERS =
+        IPoolAddressesProviderRegistry(0xbaA999AC55EAce41CcAE355c77809e68Bb345170);
     IERC20 internal WETH = IERC20(0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2);
     IERC20 internal USDC = IERC20(0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48);
     address internal SOLVER = 0x95480d3f27658E73b2785D30beb0c847D78294c7;
     uint256 internal DEBT = 92e6;
     uint256 internal PRINCIPAL = 60e6;
-    uint256 internal constant VARIABLE = uint256(DataTypes.InterestRateMode.VARIABLE);
-
-    struct Fill {
-        GPv2Order.Data order;
-        bytes signature;
-        bytes uid;
-    }
-
     AavePositionProtection internal handler;
     AaveV3PositionProtector internal protector;
     IERC20 internal aWeth;
@@ -67,19 +70,44 @@ abstract contract AaveV3DebtFirstFixture is Test {
     uint256 internal sellLimit;
     uint192 internal cap;
     bool internal forkEnabled;
-
-    modifier onFork() {
-        IV3ForkCheats(address(vm)).skip(!forkEnabled);
-        _;
-    }
-
     uint64 internal trigger = 1.1 ether;
     uint64 internal targetHF = 1.5 ether;
     uint256 internal initialHF = 1.095 ether;
     uint256 internal maxSupply;
     uint32 internal ruleLifetime = 1 hours;
 
-    function _selectFork() internal virtual returns (bool);
+    modifier onFork() {
+        IV3ForkCheats(address(vm)).skip(!forkEnabled);
+        _;
+    }
+
+    function test_V3FullBuyRedeemsAuthorizedATokens() external onFork {
+        Fill memory fill = _preview(targetHF);
+        uint256 collateralBefore = aWeth.balanceOf(borrower);
+        uint256 debtBefore = variableUsdc.balanceOf(borrower);
+        uint256 allowanceBefore = aWeth.allowance(borrower, address(protector));
+        uint256 spent = fairSell * 98 / 100;
+        assertTrue(protector.quoteInputs().canQuote);
+        _assertNoResidue();
+        assertEq(SETTLEMENT.filledAmount(fill.uid), 0);
+
+        vm.expectCall(address(POOL), abi.encodeCall(IPool.repay, (address(USDC), PRINCIPAL, VARIABLE, borrower)));
+        vm.expectCall(address(aWeth), abi.encodeCall(IERC20.transferFrom, (borrower, address(protector), sellLimit)));
+        vm.expectCall(address(POOL), abi.encodeCall(IPool.withdraw, (address(WETH), sellLimit, address(protector))));
+        _settle(fill, spent);
+
+        assertEq(SETTLEMENT.filledAmount(fill.uid), buy);
+        assertApproxEqAbs(debtBefore - variableUsdc.balanceOf(borrower), PRINCIPAL, 2);
+        assertApproxEqAbs(collateralBefore - aWeth.balanceOf(borrower), spent, 10);
+        assertLe(allowanceBefore - aWeth.allowance(borrower, address(protector)), cap);
+        assertGe(_healthFactor(), targetHF);
+        emit log_named_decimal_uint("Opening debt (USDC)", debtBefore, 6);
+        emit log_named_decimal_uint("Repaid (USDC)", PRINCIPAL, 6);
+        emit log_named_decimal_uint("Sale cap (WETH)", cap, 18);
+        emit log_named_decimal_uint("Final HF", _healthFactor(), 18);
+        assertFalse(REGISTRY.singleOrders(address(protector), REGISTRY.hash(_params())));
+        _assertNoResidue();
+    }
 
     function setUp() public {
         if (!_selectFork()) return;
@@ -121,41 +149,7 @@ abstract contract AaveV3DebtFirstFixture is Test {
         deal(address(USDC), address(SETTLEMENT), USDC.balanceOf(address(SETTLEMENT)) + buy);
     }
 
-    function test_V3FullBuyRedeemsAuthorizedATokens() external onFork {
-        Fill memory fill = _preview(targetHF);
-        uint256 collateralBefore = aWeth.balanceOf(borrower);
-        uint256 debtBefore = variableUsdc.balanceOf(borrower);
-        uint256 allowanceBefore = aWeth.allowance(borrower, address(protector));
-        uint256 spent = fairSell * 98 / 100;
-        assertTrue(protector.quoteInputs().canQuote);
-        _assertNoResidue();
-        assertEq(SETTLEMENT.filledAmount(fill.uid), 0);
-
-        vm.expectCall(address(POOL), abi.encodeCall(IPool.repay, (address(USDC), PRINCIPAL, VARIABLE, borrower)));
-        vm.expectCall(address(aWeth), abi.encodeCall(IERC20.transferFrom, (borrower, address(protector), sellLimit)));
-        vm.expectCall(address(POOL), abi.encodeCall(IPool.withdraw, (address(WETH), sellLimit, address(protector))));
-        _settle(fill, spent);
-
-        assertEq(SETTLEMENT.filledAmount(fill.uid), buy);
-        assertApproxEqAbs(debtBefore - variableUsdc.balanceOf(borrower), PRINCIPAL, 2);
-        assertApproxEqAbs(collateralBefore - aWeth.balanceOf(borrower), spent, 10);
-        assertLe(allowanceBefore - aWeth.allowance(borrower, address(protector)), cap);
-        assertGe(_healthFactor(), targetHF);
-        emit log_named_decimal_uint("Opening debt (USDC)", debtBefore, 6);
-        emit log_named_decimal_uint("Repaid (USDC)", PRINCIPAL, 6);
-        emit log_named_decimal_uint("Sale cap (WETH)", cap, 18);
-        emit log_named_decimal_uint("Final HF", _healthFactor(), 18);
-        assertFalse(REGISTRY.singleOrders(address(protector), REGISTRY.hash(_params())));
-        _assertNoResidue();
-    }
-
-    function _healthFactor() internal view returns (uint256 hf) {
-        (,,,,, hf) = POOL.getUserAccountData(borrower);
-    }
-
-    function _params() internal view returns (IConditionalOrder.ConditionalOrderParams memory) {
-        return IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), "");
-    }
+    function _selectFork() internal virtual returns (bool);
 
     function _preview(uint64 target) internal returns (Fill memory fill) {
         IAavePositionProtector.PositionProtectionConfig memory settings =
@@ -163,8 +157,8 @@ abstract contract AaveV3DebtFirstFixture is Test {
         vm.prank(borrower);
         protector.registerProtection(settings, cap, uint32(block.timestamp + ruleLifetime));
         string memory adapter = Strings.toHexString(address(protector));
-        string memory suffix = string.concat(
-            '},"flashloan":{"liquidityProvider":"',
+        string memory appData = string.concat(
+            '{"metadata":{"flashloan":{"liquidityProvider":"',
             Strings.toHexString(address(POOL)),
             '","protocolAdapter":"',
             adapter,
@@ -182,9 +176,8 @@ abstract contract AaveV3DebtFirstFixture is Test {
                 CowToken(address(USDC)),
                 sellLimit,
                 buy,
-                suffix,
-                uint32(block.timestamp + 300),
-                PRINCIPAL
+                keccak256(bytes(appData)),
+                uint32(block.timestamp + 300)
             )
         );
         (fill.order, fill.signature) =
@@ -255,17 +248,17 @@ abstract contract AaveV3DebtFirstFixture is Test {
         assertEq(WETH.allowance(address(protector), address(POOL)), 0);
         assertEq(USDC.allowance(address(protector), address(POOL)), 0);
     }
+
+    function _healthFactor() internal view returns (uint256 hf) {
+        (,,,,, hf) = POOL.getUserAccountData(borrower);
+    }
+
+    function _params() internal view returns (IConditionalOrder.ConditionalOrderParams memory) {
+        return IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), "");
+    }
 }
 
 contract AaveV3DebtFirstForkTest is AaveV3DebtFirstFixture {
-    function _selectFork() internal override returns (bool) {
-        string memory rpc = vm.envOr("AAVE_V3_FORK_RPC", string(""));
-        if (bytes(rpc).length == 0) return false;
-        vm.createSelectFork(rpc, 26_499_241);
-        assertEq(block.chainid, 1);
-        return true;
-    }
-
     function test_V3MissingFillAfterSettlementRollsBack() external onFork {
         Fill memory fill = _preview(1.5 ether);
         // Make only the UID getter return zero while the actual trade and transfers still execute.
@@ -298,6 +291,14 @@ contract AaveV3DebtFirstForkTest is AaveV3DebtFirstFixture {
         vm.prank(POOL.ADDRESSES_PROVIDER().getPoolConfigurator());
         POOL.updateFlashloanPremium(higherPremium);
         _assertRollback(fill, fairSell, IAavePositionProtector.InvalidLoan.selector);
+    }
+
+    function _selectFork() internal override returns (bool) {
+        string memory rpc = vm.envOr("AAVE_V3_FORK_RPC", string(""));
+        if (bytes(rpc).length == 0) return false;
+        vm.createSelectFork(rpc, 26_499_241);
+        assertEq(block.chainid, 1);
+        return true;
     }
 }
 

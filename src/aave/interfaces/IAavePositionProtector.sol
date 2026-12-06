@@ -5,37 +5,60 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 /// @notice Protects one borrower's position by repaying debt with a collateral sale.
 interface IAavePositionProtector {
-    /// @notice Checks the sell limit against the registered cap and the position against its HF trigger. During settlement, verifies the authorized quote.
-    function isOrderEligible(uint256 sellLimit, bytes32 quoteHash) external view returns (bool);
-
     /// @notice The borrower's selected market and the policy for selling collateral.
     struct PositionProtectionConfig {
-        address market; // The V3 Pool or V4 Spoke holding the position.
+        /// @notice The V3 Pool or V4 Spoke holding the position.
+        address market;
+        /// @notice Reserve asset the borrower authorizes the Protector to sell.
         IERC20 collateralToken;
-        uint64 triggerHF; // Start protection at or below this health factor, scaled by 1e18.
+        /// @notice Start protection at or below this health factor, scaled by 1e18.
+        uint64 triggerHF;
+        /// @notice Reserve asset whose debt the Protector may repay.
         IERC20 debtToken;
-        uint64 targetHF; // Minimum health factor after repayment, scaled by 1e18.
-        uint16 maxOraclePriceDiscountBps; // Largest discount from the oracle price allowed on actual spend.
+        /// @notice Minimum health factor after repayment, scaled by 1e18.
+        uint64 targetHF;
+        /// @notice Largest discount from the oracle price allowed on actual spend.
+        uint16 maxOraclePriceDiscountBps;
     }
 
     /// @notice The position, token prices, and loan terms Watch Tower needs to size a trade.
     struct PositionQuoteData {
-        bool active; // This setup can still be used.
-        bool canQuote; // The position, permissions and market allow a quote at this block.
-        uint16 collateralFactorBps; // The factor Aave will apply to the collateral after withdrawal.
+        /// @notice The rule is registered and its expiry has not passed.
+        bool active;
+        /// @notice The position, permissions and market allow a quote at this block.
+        bool canQuote;
+        /// @notice The factor Aave will apply to the collateral after withdrawal.
+        uint16 collateralFactorBps;
+        /// @notice Number of decimals used by the collateral token.
         uint8 collateralDecimals;
+        /// @notice Number of decimals used by the debt token.
         uint8 debtDecimals;
+        /// @notice Pool that lends the chosen debt token for settlement.
         address flashLender;
+        /// @notice Market, token pair, and protection limits selected by the borrower.
         PositionProtectionConfig config;
+        /// @notice Flash loan premium in basis points at the quoted block.
         uint128 flashLoanFeeBps;
-        uint256 allowance; // Lesser of the stored collateral cap and current withdrawal permission.
+        /// @notice Lesser of the stored collateral cap and current withdrawal permission.
+        uint256 allowance;
+        /// @notice Underlying collateral supplied in the selected reserve, in token base units.
         uint256 collateralBalance;
+        /// @notice Outstanding debt in the selected reserve, in token base units.
         uint256 debtAmount;
+        /// @notice Oracle price of one whole collateral token in market reference units.
         uint256 collateralOraclePrice;
+        /// @notice Oracle price of one whole debt token in the same market reference units.
         uint256 debtOraclePrice;
-        uint256 collateralDebitBuffer; // Extra collateral Aave may debit due to share rounding.
-        uint32 expiry; // Zero means the rule has no expiry.
+        /// @notice Extra collateral Aave may debit due to share rounding.
+        uint256 collateralDebitBuffer;
+        /// @notice Zero means the rule has no expiry.
+        uint32 expiry;
     }
+
+    /// @notice A CoW fill reduced the borrower's debt and satisfied the rule.
+    /// @param collateralSpent Measured collateral debit after resupply or a wallet refund, in collateral base units.
+    /// @param finalHF Health factor after Aave collected the loan repayment, scaled by 1e18.
+    event ProtectionUsed(uint256 collateralSpent, uint256 finalHF);
 
     /// @notice The registry and router must use the same settlement domain, with a configured vault relayer.
     error InvalidDeployment();
@@ -66,11 +89,6 @@ interface IAavePositionProtector {
     /// @notice The settlement or repayment moved an unexpected balance or left an allowance.
     error UnexpectedTokenMovement();
 
-    /// @notice A CoW fill reduced the borrower's debt and satisfied the rule.
-    /// @param collateralSpent Measured collateral debit after resupply or a wallet refund, in collateral base units.
-    /// @param finalHF Health factor after Aave collected the loan repayment, scaled by 1e18.
-    event ProtectionUsed(uint256 collateralSpent, uint256 finalHF);
-
     /// @notice Cancels the borrower's position protection rule and removes its ComposableCoW order.
     /// @dev Re-enabling can authorize an unfilled, unexpired order that meets the new settings.
     function cancel() external;
@@ -93,4 +111,10 @@ interface IAavePositionProtector {
     /// @param callbackData CoW settlement data forwarded by the flash-loan router.
     function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData)
         external;
+
+    /// @notice Checks the sell limit against the registered cap and the position against its HF trigger. During settlement, verifies the authorized quote.
+    /// @param sellLimit Maximum collateral the order may sell, in token base units.
+    /// @param quoteHash Hash of the encoded quote used to build the order.
+    /// @return True when the rule permits this order at the current stage of the loan.
+    function isOrderEligible(uint256 sellLimit, bytes32 quoteHash) external view returns (bool);
 }

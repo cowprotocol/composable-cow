@@ -29,12 +29,12 @@ import {GPv2TradeEncoder} from "../vendored/GPv2TradeEncoder.sol";
 contract RoundedAToken is ERC20Mock {
     bool private roundUp;
 
-    function scaledBalanceOf(address account) external view returns (uint256) {
-        return balanceOf(account);
-    }
-
     function roundTransfersUp() external {
         roundUp = true;
+    }
+
+    function scaledBalanceOf(address account) external view returns (uint256) {
+        return balanceOf(account);
     }
 
     function _transfer(address from, address to, uint256 value) internal override {
@@ -56,12 +56,6 @@ contract PoolFixture {
     constructor(ERC20Mock weth_, ERC20Mock usdc_) {
         weth = weth_;
         usdc = usdc_;
-    }
-
-    function getUserAccountData(address owner) public view returns (uint256[6] memory data) {
-        uint256 outstanding = debt.balanceOf(owner);
-        uint256 weightedPrice = PercentageMath.percentMulCeil(2_000e6, LIQUIDATION_THRESHOLD);
-        data[5] = outstanding == 0 ? type(uint256).max : aWeth.balanceOf(owner) * weightedPrice / outstanding;
     }
 
     function flashLoanSimple(address receiver, address asset, uint256 amount, bytes calldata data, uint16) external {
@@ -93,10 +87,23 @@ contract PoolFixture {
         require(weth.transferFrom(msg.sender, address(this), amount), "collateral refund");
         aWeth.mint(owner, amount);
     }
+
+    function getUserAccountData(address owner) public view returns (uint256[6] memory data) {
+        uint256 outstanding = debt.balanceOf(owner);
+        uint256 weightedPrice = PercentageMath.percentMulCeil(2_000e6, LIQUIDATION_THRESHOLD);
+        data[5] = outstanding == 0 ? type(uint256).max : aWeth.balanceOf(owner) * weightedPrice / outstanding;
+    }
 }
 
 contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock(), new ERC20Mock()) {
     using ReserveConfiguration for DataTypes.ReserveConfigurationMap;
+
+    struct Trade {
+        /// @notice Full BUY order returned by the registered handler.
+        GPv2Order.Data order;
+        /// @notice ERC-1271 signature payload for the Protector and this order.
+        bytes signature;
+    }
 
     uint256 private constant WETH_SALE = 0.025 ether;
     uint128 private constant PREMIUM_BPS = 5;
@@ -107,39 +114,14 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
     uint256 private constant USDC_LOAN = 50e6;
     uint64 private constant TRIGGER = 1.1e18;
     uint64 private constant TARGET = 1.2e18;
-    string private constant APP_DATA_SUFFIX = '}},"version":"1.15.0"}';
-
-    struct Trade {
-        GPv2Order.Data order;
-        bytes signature;
-    }
-
     address private immutable borrower = makeAddr("borrower");
     PoolFixture private immutable market = PoolFixture(address(this));
     IPoolAddressesProviderRegistry private immutable providers = IPoolAddressesProviderRegistry(address(this));
+    AavePositionProtection private immutable handler = new AavePositionProtection();
     ComposableCoW private registry;
     FlashLoanRouter private router;
     AaveV3PositionProtector private protector;
-    AavePositionProtection private immutable handler = new AavePositionProtection();
     uint32 private orderExpiry;
-
-    function setUp() public override {
-        super.setUp();
-        router = new FlashLoanRouter(ICowSettlement(address(settlement)));
-        registry = new ComposableCoW(address(settlement));
-        protector = _deploy(borrower);
-        GPv2AllowListAuthentication auth = GPv2AllowListAuthentication(address(settlement.authenticator()));
-        vm.prank(admin.addr);
-        auth.addSolver(address(router));
-
-        weth.mint(address(this), 1 ether);
-        usdc.mint(address(this), 1_000e6);
-        usdc.mint(address(settlement), 1_000e6);
-        orderExpiry = uint32(block.timestamp + 5 minutes);
-        _open(market, protector);
-        _mockMarket(market);
-        _register(market, protector, TARGET);
-    }
 
     function test_onlyBorrowerCanEnableOrCancel() external {
         IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
@@ -188,21 +170,6 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         _assertUnapprovedPair(IERC20(address(weth)), IERC20(makeAddr("unapprovedDebt")));
     }
 
-    function _assertUnapprovedPair(IERC20 sellToken, IERC20 buyToken) private {
-        Trade memory trade = _quote(protector, PROCEEDS);
-        (, ComposableCoW.PayloadStruct memory payload) =
-            abi.decode(trade.signature, (GPv2Order.Data, ComposableCoW.PayloadStruct));
-        AavePositionProtection.Quote memory quote = abi.decode(payload.offchainInput, (AavePositionProtection.Quote));
-        quote.sellToken = sellToken;
-        quote.buyToken = buyToken;
-        payload.offchainInput = abi.encode(quote);
-        trade.order.sellToken = sellToken;
-        trade.order.buyToken = buyToken;
-        trade.signature = abi.encode(trade.order, payload);
-
-        _assertFailedFill(trade, PROCEEDS, abi.encodeWithSelector(IAavePositionProtector.InvalidRule.selector));
-    }
-
     function test_fill_RequiresSingleCollateralSingleDebtAndNoEMode() external {
         Trade memory trade = _quote(protector, PROCEEDS);
         _mockMarketCall(address(market), IPool.getUserEMode.selector, 1);
@@ -214,13 +181,6 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         _assertUnsupportedPosition(trade);
         _mockMarketCall(address(market), IPool.getUserConfiguration.selector, 6 | (1 << 4));
         _assertUnsupportedPosition(trade);
-    }
-
-    function _assertUnsupportedPosition(Trade memory trade) private {
-        assertFalse(protector.quoteInputs().canQuote);
-        vm.expectRevert();
-        _fill(trade, PROCEEDS);
-        _assertRolledBack(trade);
     }
 
     function test_quoteInputs_WaitForQuoteAndUsableReserves() external {
@@ -292,15 +252,17 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         assertEq(nextMarket.debt().balanceOf(borrower), DEBT - USDC_LOAN);
     }
 
-    function test_fill_ChargesPremiumAndRefundsSurplusWithoutSpendingExistingBalances() external {
-        FLASHLOAN_PREMIUM_TOTAL = PREMIUM_BPS;
+    function testFuzz_fillRefundsOnlySurplusAfterActualPremium(uint16 feeBps, uint32 surplus) external {
+        feeBps = uint16(bound(feeBps, 0, 100));
+        surplus = uint32(bound(surplus, 0, 10e6));
+        FLASHLOAN_PREMIUM_TOTAL = feeBps;
         weth.mint(address(protector), 1 ether);
         usdc.mint(address(protector), 3e6);
         aWeth.mint(address(protector), 2 ether);
 
-        assertEq(protector.quoteInputs().flashLoanFeeBps, PREMIUM_BPS);
-        uint256 repayment = USDC_LOAN + PercentageMath.percentMulCeil(USDC_LOAN, PREMIUM_BPS);
-        uint256 buyAmount = repayment + 1e6;
+        assertEq(protector.quoteInputs().flashLoanFeeBps, feeBps);
+        uint256 repayment = USDC_LOAN + PercentageMath.percentMulCeil(USDC_LOAN, feeBps);
+        uint256 buyAmount = repayment + surplus;
         // Twice the signed limit price buys the debt tokens with half the WETH.
         _fill(_quote(protector, buyAmount), 2 * buyAmount);
         assertEq(aWeth.balanceOf(borrower), COLLATERAL - WETH_SALE / 2);
@@ -317,18 +279,18 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         FLASHLOAN_PREMIUM_TOTAL = PREMIUM_BPS;
         aWeth.roundTransfersUp();
         uint256 floor = 48_500_001;
-        Trade memory trade = _quote(protector, floor - 1, 48e6);
+        Trade memory trade = _quote(protector, floor - 1);
         vm.expectRevert(abi.encodeWithSelector(IAavePositionProtector.PriceBelowOracleFloor.selector, floor - 1, floor));
         _fill(trade, floor - 1, 48e6);
         _assertRolledBack(trade);
-        _fill(_quote(protector, floor, 48e6), floor, 48e6);
+        _fill(_quote(protector, floor), floor, 48e6);
     }
 
     function test_fill_ReturnsUnusedWethToBorrowerWhenSupplyCapBlocksRefund() external {
         supplyCapReached = true;
         // 47 USDC clears the 24.25 USDC floor on the actual sale. The gross withdrawal's floor is 48.5 USDC.
         uint256 buyAmount = 47e6;
-        Trade memory trade = _quote(protector, buyAmount, buyAmount);
+        Trade memory trade = _quote(protector, buyAmount);
         _fill(trade, 2 * buyAmount, buyAmount);
         assertEq(settlement.filledAmount(_uid(trade.order)), buyAmount);
         assertEq(debt.balanceOf(borrower), DEBT - buyAmount);
@@ -424,6 +386,46 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         _assertFailedFill(_quote(protector, PROCEEDS), PROCEEDS, reason);
     }
 
+    function setUp() public override {
+        super.setUp();
+        router = new FlashLoanRouter(ICowSettlement(address(settlement)));
+        registry = new ComposableCoW(address(settlement));
+        protector = _deploy(borrower);
+        GPv2AllowListAuthentication auth = GPv2AllowListAuthentication(address(settlement.authenticator()));
+        vm.prank(admin.addr);
+        auth.addSolver(address(router));
+
+        weth.mint(address(this), 1 ether);
+        usdc.mint(address(this), 1_000e6);
+        usdc.mint(address(settlement), 1_000e6);
+        orderExpiry = uint32(block.timestamp + 5 minutes);
+        _open(market, protector);
+        _mockMarket(market);
+        _register(market, protector, TARGET);
+    }
+
+    function _assertUnapprovedPair(IERC20 sellToken, IERC20 buyToken) private {
+        Trade memory trade = _quote(protector, PROCEEDS);
+        (, ComposableCoW.PayloadStruct memory payload) =
+            abi.decode(trade.signature, (GPv2Order.Data, ComposableCoW.PayloadStruct));
+        AavePositionProtection.Quote memory quote = abi.decode(payload.offchainInput, (AavePositionProtection.Quote));
+        quote.sellToken = sellToken;
+        quote.buyToken = buyToken;
+        payload.offchainInput = abi.encode(quote);
+        trade.order.sellToken = sellToken;
+        trade.order.buyToken = buyToken;
+        trade.signature = abi.encode(trade.order, payload);
+
+        _assertFailedFill(trade, PROCEEDS, abi.encodeWithSelector(IAavePositionProtector.InvalidRule.selector));
+    }
+
+    function _assertUnsupportedPosition(Trade memory trade) private {
+        assertFalse(protector.quoteInputs().canQuote);
+        vm.expectRevert();
+        _fill(trade, PROCEEDS);
+        _assertRolledBack(trade);
+    }
+
     function _deploy(address owner) private returns (AaveV3PositionProtector) {
         return new AaveV3PositionProtector(handler, registry, IPool(address(this)), router, owner, providers);
     }
@@ -500,34 +502,6 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         ownerProtector.registerProtection(config);
     }
 
-    function _quote(AaveV3PositionProtector owner, uint256 proceeds) private view returns (Trade memory trade) {
-        return _quote(owner, proceeds, USDC_LOAN);
-    }
-
-    function _quote(AaveV3PositionProtector owner, uint256 proceeds, uint256 principal)
-        private
-        view
-        returns (Trade memory trade)
-    {
-        bytes memory data = proceeds == 0
-            ? bytes("")
-            : abi.encode(
-                AavePositionProtection.Quote(
-                    IERC20(address(weth)),
-                    IERC20(address(usdc)),
-                    WETH_SALE,
-                    proceeds,
-                    APP_DATA_SUFFIX,
-                    orderExpiry,
-                    principal
-                )
-            );
-        IConditionalOrder.ConditionalOrderParams memory params =
-            IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), "");
-        (trade.order, trade.signature) =
-            registry.getTradeableOrderWithSignature(address(owner), params, data, new bytes32[](0));
-    }
-
     function _fill(Trade memory trade, uint256 proceeds) private {
         _fill(trade, proceeds, USDC_LOAN);
     }
@@ -538,6 +512,37 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         loans[0] = Loan.Data(loanAmount, IBorrower(trade.order.receiver), address(this), RouterToken(address(usdc)));
         vm.prank(solver.addr);
         router.flashLoanAndSettle(loans, data);
+    }
+
+    function _assertRolledBack(Trade memory trade) private {
+        assertEq(settlement.filledAmount(_uid(trade.order)), 0);
+        assertEq(debt.balanceOf(borrower), DEBT);
+        assertEq(aWeth.balanceOf(borrower), COLLATERAL);
+        assertTrue(protector.quoteInputs().active);
+    }
+
+    function _assertFailedFill(Trade memory trade, uint256 proceeds, bytes memory reason) private {
+        vm.expectRevert(reason);
+        _fill(trade, proceeds);
+        _assertRolledBack(trade);
+    }
+
+    function _quote(AaveV3PositionProtector owner, uint256 proceeds) private view returns (Trade memory trade) {
+        bytes memory data = proceeds == 0
+            ? bytes("")
+            : abi.encode(
+                AavePositionProtection.Quote(
+                    IERC20(address(weth)), IERC20(address(usdc)), WETH_SALE, proceeds, keccak256("app data"), orderExpiry
+                )
+            );
+        IConditionalOrder.ConditionalOrderParams memory params =
+            IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), "");
+        (trade.order, trade.signature) =
+            registry.getTradeableOrderWithSignature(address(owner), params, data, new bytes32[](0));
+    }
+
+    function _uid(GPv2Order.Data memory order) private view returns (bytes memory uid) {
+        uid = abi.encodePacked(GPv2Order.hash(order, settlement.domainSeparator()), order.receiver, order.validTo);
     }
 
     function _settlementCall(Trade memory trade, uint256 proceeds) private pure returns (bytes memory) {
@@ -564,22 +569,5 @@ contract AaveV3PositionProtectorTest is CoWProtocol, PoolFixture(new ERC20Mock()
         });
         GPv2Interaction.Data[][3] memory interactions;
         return abi.encodeCall(GPv2Settlement.settle, (tokens, prices, trades, interactions));
-    }
-
-    function _uid(GPv2Order.Data memory order) private view returns (bytes memory uid) {
-        uid = abi.encodePacked(GPv2Order.hash(order, settlement.domainSeparator()), order.receiver, order.validTo);
-    }
-
-    function _assertRolledBack(Trade memory trade) private {
-        assertEq(settlement.filledAmount(_uid(trade.order)), 0);
-        assertEq(debt.balanceOf(borrower), DEBT);
-        assertEq(aWeth.balanceOf(borrower), COLLATERAL);
-        assertTrue(protector.quoteInputs().active);
-    }
-
-    function _assertFailedFill(Trade memory trade, uint256 proceeds, bytes memory reason) private {
-        vm.expectRevert(reason);
-        _fill(trade, proceeds);
-        _assertRolledBack(trade);
     }
 }

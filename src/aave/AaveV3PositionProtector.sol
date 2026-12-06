@@ -44,27 +44,21 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     }
 
     /// @notice Protects the position up to its current aToken allowance until cancelled or filled.
+    /// @param config Market, selected pair and health factor thresholds.
     function registerProtection(PositionProtectionConfig calldata config) external {
         _enableProtection(config, type(uint256).max, 0);
     }
 
     /// @notice Enables protection with a fixed collateral cap and optional expiry (zero means no expiry).
+    /// @param config Market, selected pair and health factor thresholds.
+    /// @param cap Maximum collateral debit in underlying token base units.
+    /// @param expiry Unix expiry timestamp, or zero for no expiry.
     function registerProtection(PositionProtectionConfig calldata config, uint192 cap, uint32 expiry) external {
         _enableProtection(config, cap, expiry);
     }
 
-    function _enableProtection(PositionProtectionConfig calldata config, uint256 cap, uint32 expiry) private {
-        require(msg.sender == borrower, BorrowerOnly());
-        require(_canonicalPool(config.market), UnsupportedPosition());
-        address aToken = IPool(config.market).getReserveAToken(address(config.collateralToken));
-        require(aToken != address(0), UnsupportedPosition());
-        uint256 allowance = IERC20(aToken).allowance(borrower, address(this));
-        if (cap == type(uint256).max) cap = Math.min(allowance, type(uint192).max);
-        require(cap <= allowance, InsufficientCollateralAllowance());
-        _registerProtection(config, uint192(cap), expiry);
-    }
-
     /// @notice Returns the V3 position and market data for pricing a trade.
+    /// @return inputs Selected pair, prices and current limits.
     function quoteInputs() external view returns (PositionQuoteData memory inputs) {
         (inputs,) = _quoteInputs();
     }
@@ -72,12 +66,6 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     /// @notice Whether this rule still needs protection, even when a permission prevents quoting.
     function protectionTriggered() external view returns (bool) {
         return _isActive() && _healthFactor(config) <= config.triggerHF;
-    }
-
-    function _canonicalPool(address market) private view returns (bool) {
-        if (market.code.length == 0) return false;
-        IPoolAddressesProvider provider = IPool(market).ADDRESSES_PROVIDER();
-        return providers.getAddressesProviderIdByAddress(address(provider)) != 0 && provider.getPool() == market;
     }
 
     /// @inheritdoc BaseAavePositionProtector
@@ -104,10 +92,6 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         if (received != amount || shares.scaledBalanceOf(address(this)) != sharesBefore) {
             revert UnexpectedTokenMovement();
         }
-    }
-
-    function _collateralBalance(PositionProtectionConfig storage config) internal view returns (uint256) {
-        return IERC20(IPool(config.market).getReserveAToken(address(config.collateralToken))).balanceOf(borrower);
     }
 
     /// @inheritdoc BaseAavePositionProtector
@@ -143,6 +127,19 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
             UnexpectedTokenMovement()
         );
         return amount;
+    }
+
+    /// @inheritdoc BaseAavePositionProtector
+    function _repayDebt(PositionProtectionConfig storage config, uint256 repayment) internal override {
+        IERC20 debt = config.debtToken;
+        address pool = config.market;
+        debt.forceApprove(pool, repayment);
+        IPool(pool).repay(address(debt), repayment, uint256(DataTypes.InterestRateMode.VARIABLE), borrower);
+        debt.forceApprove(pool, 0);
+    }
+
+    function _collateralBalance(PositionProtectionConfig storage config) internal view returns (uint256) {
+        return IERC20(IPool(config.market).getReserveAToken(address(config.collateralToken))).balanceOf(borrower);
     }
 
     /// @inheritdoc BaseAavePositionProtector
@@ -205,15 +202,6 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     }
 
     /// @inheritdoc BaseAavePositionProtector
-    function _repayDebt(PositionProtectionConfig storage config, uint256 repayment) internal override {
-        IERC20 debt = config.debtToken;
-        address pool = config.market;
-        debt.forceApprove(pool, repayment);
-        IPool(pool).repay(address(debt), repayment, uint256(DataTypes.InterestRateMode.VARIABLE), borrower);
-        debt.forceApprove(pool, 0);
-    }
-
-    /// @inheritdoc BaseAavePositionProtector
     function _debtBalance(PositionProtectionConfig storage config) internal view override returns (uint256) {
         return IERC20(IPool(config.market).getReserveVariableDebtToken(address(config.debtToken))).balanceOf(borrower);
     }
@@ -221,5 +209,22 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     /// @inheritdoc BaseAavePositionProtector
     function _healthFactor(PositionProtectionConfig storage config) internal view override returns (uint256 hf) {
         (,,,,, hf) = IPool(config.market).getUserAccountData(borrower);
+    }
+
+    function _enableProtection(PositionProtectionConfig calldata config, uint256 cap, uint32 expiry) private {
+        require(msg.sender == borrower, BorrowerOnly());
+        require(_canonicalPool(config.market), UnsupportedPosition());
+        address aToken = IPool(config.market).getReserveAToken(address(config.collateralToken));
+        require(aToken != address(0), UnsupportedPosition());
+        uint256 allowance = IERC20(aToken).allowance(borrower, address(this));
+        if (cap == type(uint256).max) cap = Math.min(allowance, type(uint192).max);
+        require(cap <= allowance, InsufficientCollateralAllowance());
+        _registerProtection(config, uint192(cap), expiry);
+    }
+
+    function _canonicalPool(address market) private view returns (bool) {
+        if (market.code.length == 0) return false;
+        IPoolAddressesProvider provider = IPool(market).ADDRESSES_PROVIDER();
+        return providers.getAddressesProviderIdByAddress(address(provider)) != 0 && provider.getPool() == market;
     }
 }
