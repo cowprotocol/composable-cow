@@ -78,6 +78,8 @@ interface IAavePositionProtector {
     error CollateralCapExceeded();
     /// @notice The router request, Aave callback, or settlement trade does not match the active loan.
     error InvalidLoan();
+    /// @notice The Aave oracle returned a zero price for one of the two reserves.
+    error InvalidOraclePrice();
     /// @notice The proceeds are below the rule's discounted oracle value for the measured collateral debit.
     error PriceBelowOracleFloor(uint256 proceeds, uint256 minimum);
     /// @notice The borrower's final health factor is below the target.
