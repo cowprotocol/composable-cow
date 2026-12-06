@@ -14,6 +14,9 @@ bytecode_hash = "none"
 cbor_metadata = false
 optimizer = true
 optimizer_runs = 20000
+# Keep the Protector deployable with its callback checks in the contract.
+additional_compiler_profiles = [{ name = "protector", optimizer_runs = 1000 }]
+compilation_restrictions = [{ paths = "src/aave/BaseAavePositionProtector.sol", optimizer_runs = 1000 }]
 
 # Opt-in: needs z3, and every build without it warns once per compilation unit.
 # Run with `FOUNDRY_PROFILE=smt forge build`.
