@@ -14,7 +14,10 @@ import {BaseConditionalOrder} from "../BaseConditionalOrder.sol";
 import {ComposableCoW} from "../ComposableCoW.sol";
 import {ERC1271Forwarder} from "../ERC1271Forwarder.sol";
 import {IConditionalOrder, IConditionalOrderGenerator} from "../interfaces/IConditionalOrder.sol";
-import {AaveProtectionSettlement} from "../aave/AaveProtectionSettlement.sol";
+import {GPv2Trade} from "cowprotocol/contracts/libraries/GPv2Trade.sol";
+import {GPv2Signing} from "cowprotocol/contracts/mixins/GPv2Signing.sol";
+import {ICowSettlement} from "../../lib/flash-loan-router/src/interface/ICowSettlement.sol";
+import {Loan} from "../../lib/flash-loan-router/src/library/Loan.sol";
 
 /// @notice Builds a full-fill buy order for the debt token needed to repay a flash loan.
 contract AavePositionProtection is BaseConditionalOrder {
@@ -117,7 +120,7 @@ contract AavePositionProtection is BaseConditionalOrder {
         IERC20 buyToken;
         uint256 sellAmount;
         uint256 buyAmount;
-        string appDataSuffix; // Exact JSON bytes after the quoted rule and principal tag in appData.
+        string appDataSuffix; // Exact JSON bytes after the loan principal tag in appData.
         uint32 validTo;
         uint256 loanPrincipal; // Debt tokens to borrow and repay on behalf of the borrower.
     }
@@ -128,7 +131,7 @@ contract AavePositionProtection is BaseConditionalOrder {
         view
         returns (GPv2Order.Data memory order, bytes memory uid, uint256 loanPrincipal)
     {
-        bytes memory signature = AaveProtectionSettlement.orderSignature(callbackData, msg.sender);
+        bytes memory signature = _orderSignature(callbackData, msg.sender);
         ComposableCoW.PayloadStruct memory payload;
         (order, payload) = abi.decode(signature, (GPv2Order.Data, ComposableCoW.PayloadStruct));
         ERC1271Forwarder protector = ERC1271Forwarder(msg.sender);
@@ -140,30 +143,58 @@ contract AavePositionProtection is BaseConditionalOrder {
         return (order, uid, abi.decode(payload.offchainInput, (Quote)).loanPrincipal);
     }
 
+    /// @dev The router forwards a loan count, settlement calldata, and any remaining loan records.
+    /// The signed order preimage in the signature supplies the UID. Settlement authenticates
+    /// the actual trade against that same preimage when it calls the Protector's EIP-1271 verifier.
+    function _orderSignature(bytes calldata callbackData, address protector)
+        private
+        pure
+        returns (bytes memory signature)
+    {
+        uint256 remainingLoans = uint256(bytes32(callbackData[:32]));
+        uint256 settlementEnd = callbackData.length - remainingLoans * Loan.ENCODED_LOAN_BYTE_SIZE;
+        bytes calldata settlement = callbackData[32:settlementEnd];
+        require(bytes4(settlement[:4]) == ICowSettlement.settle.selector, IAavePositionProtector.InvalidLoan());
+
+        (,, GPv2Trade.Data[] memory trades) = abi.decode(settlement[4:], (uint256, uint256, GPv2Trade.Data[]));
+        for (uint256 i; i < trades.length; ++i) {
+            GPv2Trade.Data memory trade = trades[i];
+            bytes memory encoded = trade.signature;
+            if (encoded.length <= 20 || address(bytes20(encoded)) != protector) continue;
+            (,,,, GPv2Signing.Scheme scheme) = GPv2Trade.extractFlags(trade.flags);
+            if (scheme != GPv2Signing.Scheme.Eip1271) continue;
+            require(signature.length == 0, IAavePositionProtector.InvalidLoan());
+
+            // GPv2 prefixes each EIP-1271 signature with its 20-byte verifier address.
+            signature = new bytes(encoded.length - 20);
+            assembly ("memory-safe") {
+                mcopy(add(signature, 32), add(encoded, 52), mload(signature))
+            }
+        }
+        require(signature.length != 0, IAavePositionProtector.InvalidLoan());
+    }
+
     /// @inheritdoc IConditionalOrderGenerator
-    function getTradeableOrder(
-        address owner,
-        address,
-        bytes32,
-        bytes calldata staticInput,
-        bytes calldata offchainInput
-    ) public pure override returns (GPv2Order.Data memory) {
+    function getTradeableOrder(address owner, address, bytes32, bytes calldata, bytes calldata offchainInput)
+        public
+        pure
+        override
+        returns (GPv2Order.Data memory)
+    {
         // Watchtower must supply a quote.
         if (offchainInput.length == 0) revert IConditionalOrder.PollTryNextBlock("repayment quote required");
         Quote memory quote = abi.decode(offchainInput, (Quote));
         require(
-            quote.loanPrincipal != 0 && quote.buyAmount >= quote.loanPrincipal && quote.sellAmount != 0,
+            address(quote.sellToken) != address(0) && address(quote.buyToken) != address(0)
+                && quote.sellToken != quote.buyToken && quote.sellAmount != 0 && quote.loanPrincipal != 0
+                && quote.buyAmount >= quote.loanPrincipal,
             IConditionalOrder.OrderNotValid("invalid repayment quote")
         );
 
-        // ComposableCoW checks that this rule ID was registered for the order owner.
-        bytes32 ruleId = abi.decode(staticInput, (bytes32));
         // The signed order commits to the loan principal even if Aave's fee changes after quoting.
         bytes32 appData = keccak256(
             abi.encodePacked(
-                '{"metadata":{"utm":{"utmContent":"aave-rule-',
-                Strings.toHexString(uint256(ruleId), 32),
-                "-",
+                '{"metadata":{"utm":{"utmContent":"aave-loan-',
                 Strings.toString(quote.loanPrincipal),
                 '"',
                 quote.appDataSuffix

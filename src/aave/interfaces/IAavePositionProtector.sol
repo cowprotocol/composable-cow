@@ -38,8 +38,10 @@ interface IAavePositionProtector {
     error InvalidDeployment();
     /// @notice Only the borrower can enable or cancel protection.
     error BorrowerOnly();
-    /// @notice The rule, its terms, or the requested order lifetime is invalid.
+    /// @notice The rule or its terms are invalid.
     error InvalidRule();
+    /// @notice The order must expire in the future and within the rule's lifetime.
+    error InvalidOrderExpiry();
     /// @notice The account must use the rule's supported collateral and debt reserves.
     error UnsupportedPosition();
     /// @notice The account is outside the interval between liquidation and the configured trigger.
@@ -60,20 +62,19 @@ interface IAavePositionProtector {
     error DebtNotReduced();
     /// @notice The settlement or repayment moved an unexpected balance or left an allowance.
     error UnexpectedTokenMovement();
+
     /// @notice A CoW fill reduced the borrower's debt and satisfied the rule.
-    /// @param setupId The setup consumed by this fill.
     /// @param collateralSpent Measured collateral debit after resupply or a wallet refund, in collateral base units.
     /// @param finalHF Health factor after Aave collected the loan repayment, scaled by 1e18.
-
-    event ProtectionUsed(bytes32 indexed setupId, uint256 collateralSpent, uint256 finalHF);
+    event ProtectionUsed(uint256 collateralSpent, uint256 finalHF);
 
     /// @notice Cancels the borrower's position protection rule and removes its ComposableCoW order.
+    /// @dev Re-enabling can authorize an unfilled, unexpired order that meets the new settings.
     function cancel() external;
 
     /// @notice Returns the balances, prices, and limits needed to size a repayment trade.
-    /// @param setupId The setup registered with ComposableCoW.
     /// @return inputs The position, market, and loan data at the block being read.
-    function quoteInputs(bytes32 setupId) external view returns (PositionQuoteData memory inputs);
+    function quoteInputs() external view returns (PositionQuoteData memory inputs);
 
     /// @notice Settles the CoW order after Aave sends the flash loan and sets aside the loan repayment.
     /// @param asset Debt token Aave lent.
@@ -91,5 +92,6 @@ interface IAavePositionProtector {
     /// @param token Debt token to borrow.
     /// @param amount Principal to repay on behalf of the borrower.
     /// @param callbackData CoW settlement data forwarded by the flash-loan router.
-    function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData) external;
+    function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData)
+        external;
 }
