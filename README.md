@@ -148,6 +148,14 @@ A watchtower must simulate funding first, then query balance-based handlers. `Tr
 
 For a TWAP with `t0 == 0`, calling `createWithContext` again can change the start time and create new fundable digests.
 
+## Aave V4 position protection
+
+A rule authorizes one collateral reserve to repay one debt reserve. Aave calculates the borrower's health factor across the entire account on that Spoke. For example, a WETH-to-USDC rule can sell WETH to repay USDC even when a separate GHO debt caused the health factor to fall. If that sale cannot reach the target health factor within the withdrawal allowance, the fill reverts. The borrower can choose a different pair or adjust the allowance.
+
+Unsold collateral normally goes back into the borrower's Aave position. If the Hub deposit cap is full or the amount buys zero shares, the Protector refunds the borrower's wallet. The final health-factor check applies in both cases.
+
+Deploy and link the V4 read-only library `AaveV4PositionLens` when building the V4 factory. Its linked address is part of the Protector creation code used for CREATE2 prediction.
+
 ## Developers
 
 ### Requirements

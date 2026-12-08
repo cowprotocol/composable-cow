@@ -30,6 +30,7 @@ interface IForkManagedHub {
 }
 
 interface IForkCheats {
+    function mockCallRevert(address callee, bytes calldata data, bytes calldata revertData) external;
     function skip(bool skipTest) external;
     function expectPartialRevert(bytes4 selector) external;
     function snapshotState() external returns (uint256);
@@ -173,6 +174,16 @@ contract AaveV4DebtFirstForkTest is Test {
         assertTrue(protector.quoteInputs().active);
         assertFalse(protector.quoteInputs().isTriggered);
         _assertBalancesAndAllowances(0);
+    }
+
+    function test_unexpectedResupplyFailureRollsBackFill() external onFork {
+        _enable(1.5 ether, 200);
+        IForkCheats(address(vm)).mockCallRevert(
+            address(GIVER),
+            abi.encodePacked(IGiverPositionManager.supplyOnBehalfOf.selector),
+            abi.encodeWithSignature("Error(string)", "unexpected resupply failure")
+        );
+        _assertRollback(_preview(), PRINCIPAL, 0.034 ether, true, AaveV4PositionProtector.ResupplyFailed.selector);
     }
 
     function test_ZeroAddCapTargetMissRollsBackWalletRefund() external onFork {
