@@ -17,12 +17,11 @@ string constant AFTER_TWAP_FINISH = "after twap finish";
  */
 library TWAPOrderMathLib {
     /**
-     * @notice Calculate the `validTo` timestamp for part of a TWAP order.
+     * @dev Calculate the `validTo` timestamp for part of a TWAP order.
      * @param startTime The start time of the TWAP order.
      * @param numParts The number of parts to split the order into.
      * @param frequency The frequency of each part (in seconds).
      * @param span The span of each part (in seconds, or 0 for the whole epoch).
-     * @return validTo Unix expiry timestamp of the current TWAP part.
      */
     function calculateValidTo(uint256 startTime, uint256 numParts, uint256 frequency, uint256 span)
         internal

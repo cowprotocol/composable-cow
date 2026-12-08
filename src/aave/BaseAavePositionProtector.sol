@@ -5,8 +5,6 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IPool} from "aave-v3-origin/contracts/interfaces/IPool.sol";
-import {ReserveConfiguration} from "aave-v3-origin/contracts/protocol/libraries/configuration/ReserveConfiguration.sol";
-import {DataTypes} from "aave-v3-origin/contracts/protocol/libraries/types/DataTypes.sol";
 import {GPv2Order} from "cowprotocol/contracts/libraries/GPv2Order.sol";
 import {GPv2Settlement} from "cowprotocol/contracts/GPv2Settlement.sol";
 
@@ -25,14 +23,13 @@ import {IAavePositionProtector} from "./interfaces/IAavePositionProtector.sol";
 /// @notice Shares Aave protection rule and settlement logic across markets.
 abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionProtector {
     using SafeERC20 for IERC20;
-    using ReserveConfiguration for DataTypes.ReserveConfigurationMap;
 
     /// @notice The account whose debt this protector repays.
     address internal immutable BORROWER;
     /// @notice Aave V3 Pool that lends the debt token and collects the flash-loan repayment.
     IPool internal immutable FLASH_LENDER;
     /// @notice Flash-loan router allowed to start a fill.
-    IFlashLoanRouter internal immutable ROUTER;
+    IFlashLoanRouter internal immutable FLASHLOAN_ROUTER;
     /// @notice Conditional order handler used to register and check protection orders.
     IConditionalOrder internal immutable HANDLER;
     /// @notice CoW settlement contract that can verify the order during a fill.
@@ -46,8 +43,6 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     bytes32 internal transient expectedCallbackHash;
     /// @notice EIP-712 digest CoW Settlement may verify while the router executes the trade.
     bytes32 internal transient activeOrderDigest;
-    /// @notice Hash of the handler input checked before repaying debt changed the health factor.
-    bytes32 internal transient activeQuoteHash;
     /// @notice Collateral spent after refunds, carried from the callback to the post-repayment event.
     uint256 internal transient netCollateralDebit;
 
@@ -66,8 +61,14 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         _;
     }
 
+    /// @notice Allows cancellation of a registered rule, including after expiry.
+    modifier whenProtectionIsRegistered() {
+        require(config.market != address(0), InvalidRule());
+        _;
+    }
+
     /// @notice Requires a registered, unexpired rule before a loan can start.
-    modifier onlyActiveProtection() {
+    modifier whenProtectionIsActive() {
         require(_isProtectionActive(), InvalidRule());
         _;
     }
@@ -75,41 +76,32 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     constructor(
         IConditionalOrder handler_,
         ComposableCoW registry,
+        GPv2Settlement settlement_,
         IPool flashLender_,
         IFlashLoanRouter router_,
         address borrower_
     ) ERC1271Forwarder(registry) {
+        // Each protector is permanently tied to these protocol contracts and this borrower.
         require(
-            address(handler_).code.length != 0 && address(registry).code.length != 0
-                && address(flashLender_).code.length != 0 && address(router_).code.length != 0 && borrower_ != address(0),
+            address(handler_) != address(0) && address(registry) != address(0) && address(settlement_) != address(0)
+                && address(flashLender_) != address(0) && address(router_) != address(0) && borrower_ != address(0),
             InvalidDeployment()
         );
 
-        GPv2Settlement settlement_ = GPv2Settlement(payable(address(router_.settlementContract())));
-        require(address(settlement_).code.length != 0, InvalidDeployment());
-
+        // Settlement's relayer pulls the collateral sold by the order.
         address vaultRelayer_ = address(settlement_.vaultRelayer());
-        require(vaultRelayer_.code.length != 0, InvalidDeployment());
-
-        require(registry.domainSeparator() == settlement_.domainSeparator(), InvalidDeployment());
+        require(vaultRelayer_ != address(0), InvalidDeployment());
 
         HANDLER = handler_;
         BORROWER = borrower_;
         FLASH_LENDER = flashLender_;
-        ROUTER = router_;
+        FLASHLOAN_ROUTER = router_;
         SETTLEMENT = settlement_;
         VAULT_RELAYER = vaultRelayer_;
     }
 
-    /// @notice Returns the account whose debt this protector repays.
-    /// @return The borrower selected at deployment.
-    function borrower() external view returns (address) {
-        return BORROWER;
-    }
-
     /// @inheritdoc IAavePositionProtector
-    function cancel() external override onlyBorrower whenIdle {
-        require(config.market != address(0), InvalidRule());
+    function cancel() external override onlyBorrower whenIdle whenProtectionIsRegistered {
         delete config;
         composableCoW.remove(composableCoW.hash(_orderParams()));
     }
@@ -118,30 +110,45 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData)
         external
         override
-        onlyActiveProtection
+        whenProtectionIsActive
     {
+        // Only the router can open a loan against the configured lender and debt reserve.
         require(
-            msg.sender == address(ROUTER) && lender == address(FLASH_LENDER) && phase == LoanPhase.Idle, InvalidLoan()
+            msg.sender == address(FLASHLOAN_ROUTER) && lender == address(FLASH_LENDER) && phase == LoanPhase.Idle
+                && token == address(config.debtToken) && amount != 0,
+            InvalidLoan()
         );
-        require(token == address(config.debtToken) && amount != 0, InvalidLoan());
+
+        // Verify the order and record the balances that must survive this loan.
         (ValidatedOrder memory terms, uint256 debtBefore) = _validateLoanOrder(callbackData, amount);
         uint256 collateralBefore = config.collateralToken.balanceOf(address(this));
         uint256 fundsBefore = config.debtToken.balanceOf(address(this));
+
+        // Bind the callback to this request before handing control to Aave.
         bytes memory data = abi.encode(terms, callbackData, fundsBefore);
         expectedCallbackHash = keccak256(abi.encode(amount, keccak256(data)));
         phase = LoanPhase.Borrowing;
         FLASH_LENDER.flashLoanSimple(address(this), token, amount, data, 0);
 
+        // The lender must have returned through our settlement callback.
         require(phase == LoanPhase.Repaying, InvalidLoan());
+
+        // A completed loan must preserve prior funds and leave no repayment allowance.
         require(
             config.collateralToken.balanceOf(address(this)) == collateralBefore
                 && config.debtToken.balanceOf(address(this)) == fundsBefore
                 && config.debtToken.allowance(address(this), lender) == 0,
             UnexpectedTokenMovement()
         );
+
+        // The selected debt must decrease even if the account health factor improved for another reason.
         require(_debtBalance(config) < debtBefore, DebtNotReduced());
+
+        // Check the borrower's target after the lender has collected repayment.
         uint256 finalHF = _healthFactor(config.market);
         require(finalHF >= config.targetHF, TargetHealthFactorMissed(finalHF));
+
+        // Report the net debit and unlock the rule for another fill.
         emit ProtectionUsed(netCollateralDebit, finalHF);
         netCollateralDebit = 0;
         phase = LoanPhase.Idle;
@@ -153,23 +160,33 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         override
         returns (bool accepted)
     {
+        // Accept only the callback for the exact loan requested by this protector.
         require(
             msg.sender == address(FLASH_LENDER) && initiator == address(this) && phase == LoanPhase.Borrowing
                 && asset == address(config.debtToken)
                 && expectedCallbackHash == keccak256(abi.encode(amount, keccak256(data))),
             InvalidLoan()
         );
+
+        // Consume the callback commitment before making another external call.
         expectedCallbackHash = 0;
         (ValidatedOrder memory terms, bytes memory callbackData, uint256 originalFunds) =
             abi.decode(data, (ValidatedOrder, bytes, uint256));
+
+        // The order must buy enough debt tokens to cover the principal and premium.
         uint256 repayment = amount + premium;
         require(terms.buyAmount >= repayment, InvalidLoan());
+
+        // Snapshot the oracle floor before repayment or settlement changes the position.
         (uint256 priceNumerator, uint256 priceDenominator) = _oraclePriceFloor();
 
+        // Verify the principal arrived before using it to repay the borrower's debt.
         IERC20 debt = config.debtToken;
         require(debt.balanceOf(address(this)) == originalFunds + amount, UnexpectedTokenMovement());
+
         _repayDebt(config, amount);
 
+        // Apply the oracle floor to the actual collateral debit after refunds.
         netCollateralDebit = _settleOrder(terms, callbackData);
         uint256 minimum = Math.mulDiv(netCollateralDebit, priceNumerator, priceDenominator, Math.Rounding.Up);
         require(terms.buyAmount >= minimum, PriceBelowOracleFloor(terms.buyAmount, minimum));
@@ -177,37 +194,31 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         // Only surplus from this execution belongs to the borrower. Preserve the earlier balance.
         uint256 available = debt.balanceOf(address(this)) - originalFunds;
         require(available >= repayment, UnexpectedTokenMovement());
-        if (available > repayment) debt.safeTransfer(BORROWER, available - repayment);
+
+        // Return surplus to the borrower before approving the lender for the exact repayment.
+        if (available > repayment) {
+            debt.safeTransfer(BORROWER, available - repayment);
+        }
+
         debt.forceApprove(address(FLASH_LENDER), repayment);
         return true;
     }
 
-    /// @inheritdoc IAavePositionProtector
-    function isOrderEligible(uint256 sellLimit, bytes32 quoteHash) external view override returns (bool) {
-        // A sell limit of zero cannot fund a repayment.
-        if (sellLimit == 0) return false;
-
-        // Repayment changes health and withdrawal can consume the allowance. Use the quote checked before both.
-        if (phase == LoanPhase.Settling) return activeQuoteHash == quoteHash;
-
-        // Outside settlement, only an idle protector with a live rule can quote.
-        if (phase != LoanPhase.Idle || !_isProtectionActive()) return false;
-
-        Position memory position = _position(config);
-        return sellLimit <= position.allowance && sellLimit <= position.collateralBalance;
+    /// @notice Returns the account whose debt this protector repays.
+    /// @return The borrower selected at deployment.
+    function borrower() external view returns (address) {
+        return BORROWER;
     }
 
-    /// @notice Answers ERC-1271 signature checks for the protector, which owns the CoW order.
-    /// @dev Settlement can spend only during the router callback for this exact digest. Other callers can preview
-    /// the signature through ComposableCoW, which checks registration and asks the handler to rebuild the order.
-    /// @param digest CoW order digest presented for verification.
-    /// @param signature Encoded order and the registry payload that authorizes it.
-    /// @return ERC-1271 magic value for an authorized order.
-    function isValidSignature(bytes32 digest, bytes memory signature) public view override returns (bytes4) {
-        if (msg.sender == address(SETTLEMENT)) {
-            require(phase == LoanPhase.Settling && activeOrderDigest == digest, InvalidLoan());
-        }
-        return super.isValidSignature(digest, signature);
+    /// @inheritdoc IAavePositionProtector
+    function isOrderEligible() external view override returns (bool) {
+        // The position was checked before repayment. Settlement must still present the exact order digest.
+        if (phase == LoanPhase.Settling) return true;
+
+        // A new order needs a live rule and a position with collateral available to sell.
+        if (phase != LoanPhase.Idle || !_isProtectionActive()) return false;
+
+        return _position(config).collateralBalance != 0;
     }
 
     /// @inheritdoc IAavePositionProtector
@@ -228,6 +239,38 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         composableCoW.create(_orderParams(), true);
     }
 
+    /// @notice Answers ERC-1271 signature checks for the protector, which owns the CoW order.
+    /// @dev Settlement can spend only during the router callback for this exact digest. Other callers can preview
+    /// the signature through ComposableCoW, which checks registration and asks the handler to rebuild the order.
+    /// @param digest CoW order digest presented for verification.
+    /// @param signature Encoded order and the registry payload that authorizes it.
+    /// @return ERC-1271 magic value for an authorized order.
+    function isValidSignature(bytes32 digest, bytes memory signature) public view override returns (bytes4) {
+        if (phase == LoanPhase.Settling) {
+            require(activeOrderDigest == digest, InvalidLoan());
+        } else {
+            require(msg.sender != address(SETTLEMENT), InvalidLoan());
+        }
+        return super.isValidSignature(digest, signature);
+    }
+
+    /// @inheritdoc IAavePositionProtector
+    function quoteInputs() public view virtual override returns (PositionQuoteData memory inputs) {
+        if (!_isProtectionActive()) return inputs;
+
+        inputs.active = true;
+        inputs.config = config;
+        inputs.position = _position(config);
+        inputs.isTriggered = inputs.position.healthFactor <= config.triggerHF;
+        if (inputs.position.collateralBalance == 0) return inputs;
+
+        inputs.canQuote = true;
+        inputs.flashLender = address(FLASH_LENDER);
+        (inputs.collateralOraclePrice, inputs.debtOraclePrice, inputs.collateralDecimals, inputs.debtDecimals) =
+            _marketPrices(config);
+        inputs.flashLoanFeeBps = FLASH_LENDER.FLASHLOAN_PREMIUM_TOTAL();
+    }
+
     /// @notice Authenticates the unfilled order and checks its sale against the current Aave position.
     /// @param callbackData Router payload containing the settlement trades.
     /// @param amount Flash-loan principal in debt token base units.
@@ -235,35 +278,52 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     /// @return debtBefore Selected debt before repayment, used to check that it decreased.
     function _validateLoanOrder(bytes calldata callbackData, uint256 amount)
         internal
+        view
         returns (ValidatedOrder memory terms, uint256 debtBefore)
     {
         bytes memory signature = _protectorSignature(callbackData);
-        (GPv2Order.Data memory order, ComposableCoW.PayloadStruct memory payload) =
-            abi.decode(signature, (GPv2Order.Data, ComposableCoW.PayloadStruct));
+        GPv2Order.Data memory order = abi.decode(signature, (GPv2Order.Data));
         bytes32 digest = GPv2Order.hash(order, composableCoW.domainSeparator());
+
+        // The UID binds this digest to this protector and the order expiry. Reject an earlier fill.
         bytes memory uid = new bytes(GPv2Order.UID_LENGTH);
         GPv2Order.packOrderUidParams(uid, digest, address(this), order.validTo);
         require(SETTLEMENT.filledAmount(uid) == 0, InvalidLoan());
+
+        // Only the borrower's selected collateral and debt assets may be traded.
         require(
             address(order.sellToken) == address(config.collateralToken)
                 && address(order.buyToken) == address(config.debtToken),
             InvalidRule()
         );
+
+        // The order must still be executable and must expire within the rule's lifetime.
         require(
             order.validTo > block.timestamp && (config.expiry == 0 || order.validTo <= config.expiry),
             InvalidOrderExpiry()
         );
-        require(order.sellAmount != 0, InvalidRule());
+
+        // Read the borrower's position before repayment can change eligibility.
         Position memory position = _position(config);
         debtBefore = position.debt;
-        uint256 hf = position.healthFactor;
-        require(debtBefore != 0, UnsupportedPosition());
+
+        // A positive principal must fit the outstanding debt. Unsupported positions report zero debt.
         require(amount <= debtBefore, InvalidLoan());
+
+        // Respect the borrower's current Aave withdrawal permission.
         require(order.sellAmount <= position.allowance, InsufficientCollateralAllowance());
-        require(_isInTriggerRange(hf, config.triggerHF), IneligibleHealthFactor(hf));
+
+        // A healthy or already liquidatable position is outside the protection interval.
+        require(
+            _isInTriggerRange(position.healthFactor, config.triggerHF), IneligibleHealthFactor(position.healthFactor)
+        );
+
+        // The selected reserve must contain enough collateral for the quoted sale.
         require(order.sellAmount <= position.collateralBalance, UnsupportedPosition());
-        require(super.isValidSignature(digest, signature) == this.isValidSignature.selector, InvalidLoan());
-        activeQuoteHash = keccak256(payload.offchainInput);
+
+        // Authenticate the full order against the registered handler before passing its terms to the lender.
+        super.isValidSignature(digest, signature);
+
         terms = ValidatedOrder(order.sellAmount, order.buyAmount, uid);
     }
 
@@ -278,21 +338,93 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         uint256 debtBeforeSwap = config.debtToken.balanceOf(address(this));
         collateral.forceApprove(VAULT_RELAYER, terms.sellLimit);
         activeOrderDigest = bytes32(terms.uid);
+
+        // Open the signature window only while the router settles this order.
         phase = LoanPhase.Settling;
-        ROUTER.borrowerCallBack(callbackData);
+        FLASHLOAN_ROUTER.borrowerCallBack(callbackData);
         phase = LoanPhase.Repaying;
+
         activeOrderDigest = bytes32(0);
-        activeQuoteHash = bytes32(0);
+
+        // Settlement must record a full fill for the same order UID.
         require(SETTLEMENT.filledAmount(terms.uid) == terms.buyAmount, InvalidLoan());
+
+        // Verify that the proceeds actually arrived.
         require(
             config.debtToken.balanceOf(address(this)) >= debtBeforeSwap + terms.buyAmount, UnexpectedTokenMovement()
         );
 
+        // Any unused relayer allowance is unsold collateral to restore.
         uint256 unused = collateral.allowance(address(this), VAULT_RELAYER);
-        if (unused == 0) return withdrawn;
+        if (unused == 0) {
+            return withdrawn;
+        }
+
+        // Revoke the remaining approval before restoring collateral.
         collateral.forceApprove(VAULT_RELAYER, 0);
         uint256 restored = _restoreCollateral(config, unused);
         return withdrawn > restored ? withdrawn - restored : 0;
+    }
+
+    /// @notice Converts the oracle price and allowed discount into a debt-to-collateral exchange rate.
+    /// @return numerator Numerator of the minimum debt base units per collateral base unit.
+    /// @return denominator Denominator of that rate.
+    function _oraclePriceFloor() internal view returns (uint256 numerator, uint256 denominator) {
+        (uint256 collateralPrice, uint256 debtPrice, uint8 collateralDecimals, uint8 debtDecimals) =
+            _marketPrices(config);
+        uint256 bps = ConditionalOrdersUtilsLib.MAX_BPS;
+        // Express the floor as debt base units per collateral base unit.
+        numerator = collateralPrice * (bps - config.maxOraclePriceDiscountBps) * 10 ** uint256(debtDecimals);
+        denominator = debtPrice * 10 ** uint256(collateralDecimals) * bps;
+    }
+
+    /// @notice Checks whether the borrower has registered a rule that has not expired.
+    /// @return True while a registered rule is within its lifetime.
+    function _isProtectionActive() internal view returns (bool) {
+        return config.market != address(0) && (config.expiry == 0 || block.timestamp < config.expiry);
+    }
+
+    /// @notice Builds the registry key shared by registration and cancellation. The registry keys it by owner separately.
+    /// @return Fixed handler, zero salt and empty static input for this protector.
+    function _orderParams() internal view returns (IConditionalOrder.ConditionalOrderParams memory) {
+        return IConditionalOrder.ConditionalOrderParams(HANDLER, bytes32(0), "");
+    }
+
+    /// @notice Checks the interval above liquidation and at or below the configured trigger.
+    /// @param hf Current health factor, scaled by 1e18.
+    /// @param triggerHF Inclusive upper threshold on the same scale.
+    /// @return True when protection may execute at this health factor.
+    function _isInTriggerRange(uint256 hf, uint64 triggerHF) internal pure returns (bool) {
+        return hf > MIN_HEALTH_FACTOR && hf <= triggerHF;
+    }
+
+    /// @dev Router data contains the loan count, the settlement call and the remaining loans.
+    /// Exactly one ERC-1271 trade must carry this Protector's signature.
+    /// @notice Extracts the single ERC-1271 trade signature addressed to this protector.
+    /// @param callbackData Router payload containing the settlement call and any remaining loans.
+    /// @return signature Encoded CoW order and registry payload without the verifier address.
+    function _protectorSignature(bytes calldata callbackData) private view returns (bytes memory signature) {
+        uint256 remainingLoans = uint256(bytes32(callbackData[:32]));
+        uint256 settlementEnd = callbackData.length - remainingLoans * Loan.ENCODED_LOAN_BYTE_SIZE;
+        bytes calldata settlementCall = callbackData[32:settlementEnd];
+        require(bytes4(settlementCall[:4]) == ICowSettlement.settle.selector, InvalidLoan());
+
+        (,, GPv2Trade.Data[] memory trades) = abi.decode(settlementCall[4:], (uint256, uint256, GPv2Trade.Data[]));
+        for (uint256 i; i < trades.length; ++i) {
+            GPv2Trade.Data memory trade = trades[i];
+            bytes memory encoded = trade.signature;
+            if (encoded.length <= 20 || address(bytes20(encoded)) != address(this)) continue;
+            (,,,, GPv2Signing.Scheme scheme) = GPv2Trade.extractFlags(trade.flags);
+            if (scheme != GPv2Signing.Scheme.Eip1271) continue;
+            require(signature.length == 0, InvalidLoan());
+
+            // GPv2 prefixes each EIP-1271 signature with its 20-byte verifier address.
+            signature = new bytes(encoded.length - 20);
+            assembly ("memory-safe") {
+                mcopy(add(signature, 32), add(encoded, 52), mload(signature))
+            }
+        }
+        require(signature.length != 0, InvalidLoan());
     }
 
     /// @notice Restores unused collateral and returns the measured position credit or wallet refund, bounded by the unused amount.
@@ -317,55 +449,6 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     /// @param settings Market and debt reserve for the current rule.
     /// @param repayment Debt token base units to repay on behalf of the borrower.
     function _repayDebt(PositionProtectionConfig storage settings, uint256 repayment) internal virtual;
-
-    /// @inheritdoc IAavePositionProtector
-    function quoteInputs() public view virtual override returns (PositionQuoteData memory inputs) {
-        if (!_isProtectionActive()) return inputs;
-
-        inputs.active = true;
-        inputs.config = config;
-        inputs.position = _position(config);
-        inputs.isTriggered = inputs.position.healthFactor <= config.triggerHF;
-        if (inputs.position.collateralBalance == 0) return inputs;
-
-        inputs.canQuote = true;
-        inputs.flashLender = address(FLASH_LENDER);
-        (inputs.collateralOraclePrice, inputs.debtOraclePrice, inputs.collateralDecimals, inputs.debtDecimals) =
-            _marketPrices(config);
-        inputs.flashLoanFeeBps = FLASH_LENDER.FLASHLOAN_PREMIUM_TOTAL();
-    }
-
-    /// @notice Converts the oracle price and allowed discount into a debt-to-collateral exchange rate.
-    /// @return numerator Numerator of the minimum debt base units per collateral base unit.
-    /// @return denominator Denominator of that rate.
-    function _oraclePriceFloor() internal view returns (uint256 numerator, uint256 denominator) {
-        (uint256 collateralPrice, uint256 debtPrice, uint8 collateralDecimals, uint8 debtDecimals) =
-            _marketPrices(config);
-        uint256 bps = ConditionalOrdersUtilsLib.MAX_BPS;
-        // Express the floor as debt base units per collateral base unit.
-        numerator = collateralPrice * (bps - config.maxOraclePriceDiscountBps) * 10 ** uint256(debtDecimals);
-        denominator = debtPrice * 10 ** uint256(collateralDecimals) * bps;
-    }
-
-    /// @notice Checks whether reading collateral balance and rounding data can produce a usable quote.
-    /// @param position Position data already read from Aave.
-    /// @param triggerHF Inclusive upper health factor threshold.
-    /// @return True when the selected debt, allowance and health factor permit a quote.
-    function _needsCollateralSnapshot(Position memory position, uint64 triggerHF) internal pure returns (bool) {
-        return position.debt != 0 && position.allowance != 0 && _isInTriggerRange(position.healthFactor, triggerHF);
-    }
-
-    /// @notice Checks whether the borrower has registered a rule that has not expired.
-    /// @return True while a registered rule is within its lifetime.
-    function _isProtectionActive() internal view returns (bool) {
-        return config.market != address(0) && (config.expiry == 0 || block.timestamp < config.expiry);
-    }
-
-    /// @notice Builds the registry key shared by registration and cancellation. The registry keys it by owner separately.
-    /// @return Fixed handler, zero salt and empty static input for this protector.
-    function _orderParams() internal view returns (IConditionalOrder.ConditionalOrderParams memory) {
-        return IConditionalOrder.ConditionalOrderParams(HANDLER, bytes32(0), "");
-    }
 
     /// @notice Reads oracle prices and decimals from the market holding the position.
     /// @param settings Market and selected token pair.
@@ -397,48 +480,4 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     /// @param market Pool or Spoke holding the position.
     /// @return hf Whole-account health factor scaled by 1e18.
     function _healthFactor(address market) internal view virtual returns (uint256 hf);
-
-    /// @notice Checks the interval above liquidation and at or below the configured trigger.
-    /// @param hf Current health factor, scaled by 1e18.
-    /// @param triggerHF Inclusive upper threshold on the same scale.
-    /// @return True when protection may execute at this health factor.
-    function _isInTriggerRange(uint256 hf, uint64 triggerHF) internal pure returns (bool) {
-        return hf > MIN_HEALTH_FACTOR && hf <= triggerHF;
-    }
-
-    /// @notice Checks whether the V3 lender allows flash loans from the selected debt reserve.
-    /// @param reserve Configuration read from the flash lender.
-    /// @return True if the reserve is active, unpaused and flash lending is enabled.
-    function _isFlashLoanEnabled(DataTypes.ReserveConfigurationMap memory reserve) internal pure returns (bool) {
-        return reserve.getActive() && !reserve.getPaused() && reserve.getFlashLoanEnabled();
-    }
-
-    /// @dev Router data contains the loan count, the settlement call and the remaining loans.
-    /// Exactly one ERC-1271 trade must carry this Protector's signature.
-    /// @notice Extracts the single ERC-1271 trade signature addressed to this protector.
-    /// @param callbackData Router payload containing the settlement call and any remaining loans.
-    /// @return signature Encoded CoW order and registry payload without the verifier address.
-    function _protectorSignature(bytes calldata callbackData) private view returns (bytes memory signature) {
-        uint256 remainingLoans = uint256(bytes32(callbackData[:32]));
-        uint256 settlementEnd = callbackData.length - remainingLoans * Loan.ENCODED_LOAN_BYTE_SIZE;
-        bytes calldata settlementCall = callbackData[32:settlementEnd];
-        require(bytes4(settlementCall[:4]) == ICowSettlement.settle.selector, InvalidLoan());
-
-        (,, GPv2Trade.Data[] memory trades) = abi.decode(settlementCall[4:], (uint256, uint256, GPv2Trade.Data[]));
-        for (uint256 i; i < trades.length; ++i) {
-            GPv2Trade.Data memory trade = trades[i];
-            bytes memory encoded = trade.signature;
-            if (encoded.length <= 20 || address(bytes20(encoded)) != address(this)) continue;
-            (,,,, GPv2Signing.Scheme scheme) = GPv2Trade.extractFlags(trade.flags);
-            if (scheme != GPv2Signing.Scheme.Eip1271) continue;
-            require(signature.length == 0, InvalidLoan());
-
-            // GPv2 prefixes each EIP-1271 signature with its 20-byte verifier address.
-            signature = new bytes(encoded.length - 20);
-            assembly ("memory-safe") {
-                mcopy(add(signature, 32), add(encoded, 52), mload(signature))
-            }
-        }
-        require(signature.length != 0, InvalidLoan());
-    }
 }
