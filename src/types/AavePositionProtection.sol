@@ -65,8 +65,9 @@ contract AavePositionProtection is BaseConditionalOrder {
         uint16 savedFactor = supply.dynamicConfigKey == collateral.dynamicConfigKey
             ? collateralFactorBps
             : spoke.getDynamicReserveConfig(collateralId, supply.dynamicConfigKey).collateralFactor;
-        eligible = savedFactor != 0 && _canOperateReserve(spoke, collateral, true)
-            && _canOperateReserve(spoke, spoke.getReserve(debtId), false);
+        eligible = savedFactor != 0
+            && _canOperateReserve(spoke, collateral, ReserveFlagsMap.PAUSED_MASK | ReserveFlagsMap.FROZEN_MASK)
+            && _canOperateReserve(spoke, spoke.getReserve(debtId), ReserveFlagsMap.PAUSED_MASK);
     }
 
     /// @notice Values the other assets at their refreshed factors and checks withdrawal constraints.
@@ -145,13 +146,11 @@ contract AavePositionProtection is BaseConditionalOrder {
         });
     }
 
-    function _canOperateReserve(ISpoke spoke, ISpoke.Reserve memory reserve, bool collateral)
+    function _canOperateReserve(ISpoke spoke, ISpoke.Reserve memory reserve, uint8 blockedFlags)
         private
         view
         returns (bool)
     {
-        uint8 blockedFlags =
-            collateral ? ReserveFlagsMap.PAUSED_MASK | ReserveFlagsMap.FROZEN_MASK : ReserveFlagsMap.PAUSED_MASK;
         if (ReserveFlags.unwrap(reserve.flags) & blockedFlags != 0) return false;
         IHub.SpokeConfig memory config = IHub(address(reserve.hub)).getSpokeConfig(reserve.assetId, address(spoke));
         // A zero add cap still permits withdrawal. Unused collateral can be returned to the borrower.

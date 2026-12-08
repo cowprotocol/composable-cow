@@ -91,7 +91,7 @@ interface IAavePositionProtector {
         uint256 otherDebt;
         /// @notice Selected debt token base units reserved for repayment rounding (V4).
         uint256 debtRoundingBuffer;
-        /// @notice Available underlying collateral in the Hub, in token base units (V4).
+        /// @notice Hub cash limits how much collateral can be withdrawn, even when the borrower has supplied more (V4, token base units).
         uint256 collateralLiquidity;
     }
 

@@ -50,7 +50,8 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         TAKER = taker_;
     }
 
-    /// @notice Enables or updates protection using the live withdrawal allowance.
+    /// @notice Uses only the selected reserves to improve the borrower's health factor across this Spoke.
+    /// @dev A fill reverts if this pair and its withdrawal allowance cannot reach the target.
     /// @param spoke Market that holds the borrower's position.
     /// @param collateralId Reserve whose collateral may be sold.
     /// @param debtId Reserve whose debt may be repaid.
@@ -112,7 +113,9 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
     function _repayDebt(PositionProtectionConfig storage config, uint256 repayment) internal override {
         config.debtToken.forceApprove(address(GIVER), repayment);
         GIVER.repayOnBehalfOf(config.market, debtReserveId, repayment, BORROWER);
-        config.debtToken.forceApprove(address(GIVER), 0);
+        if (config.debtToken.allowance(address(this), address(GIVER)) != 0) {
+            config.debtToken.forceApprove(address(GIVER), 0);
+        }
     }
 
     /// @inheritdoc BaseAavePositionProtector
@@ -132,10 +135,10 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
     }
 
     /// @inheritdoc BaseAavePositionProtector
-    function _restoreCollateral(PositionProtectionConfig storage config, uint256 amount)
+    function _refundUnusedCollateral(PositionProtectionConfig storage config, uint256 amount)
         internal
         override
-        returns (uint256 restored)
+        returns (uint256 refunded)
     {
         IERC20 collateral = config.collateralToken;
         uint256 suppliedBefore = _collateralBalance(config);

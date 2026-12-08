@@ -45,20 +45,33 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
     AaveV4PositionProtector private protector;
     address private predictedProtector;
     AaveV4PositionProtectorFactory private factory;
+    AaveV4PositionProtectorFactory.Dependencies private deps;
 
     function test_factoryReturnsExistingProtectorAndSeparatesBorrowers() external {
         vm.prank(borrower);
-        assertEq(address(factory.deploy()), address(protector));
+        assertEq(address(factory.deploy(deps)), address(protector));
 
         address other = makeAddr("second borrower");
-        address predicted = factory.predict(other);
+        address predicted = factory.predict(other, deps);
         assertTrue(predicted != address(protector));
         assertEq(predicted.code.length, 0);
         vm.prank(other);
-        AaveV4PositionProtector second = factory.deploy();
+        AaveV4PositionProtector second = factory.deploy(deps);
         assertEq(address(second), predicted);
         assertEq(second.borrower(), other);
-        assertEq(factory.predict(borrower), address(protector));
+        assertEq(factory.predict(borrower, deps), address(protector));
+    }
+
+    function test_sameBorrowerCanUseNewDependencies() external {
+        AaveV4PositionProtectorFactory.Dependencies memory updated = deps;
+        updated.router = new FlashLoanRouter(ICowSettlement(address(settlement)));
+        address predicted = factory.predict(borrower, updated);
+        assertTrue(predicted != address(protector));
+        vm.startPrank(borrower);
+        assertEq(address(factory.deploy(updated)), predicted);
+        assertEq(address(factory.deploy(updated)), predicted);
+        assertEq(address(factory.deploy(deps)), address(protector));
+        vm.stopPrank();
     }
 
     function test_switchSpokeAndPairKeepsBorrowersPredictedProtector() external {
@@ -321,9 +334,23 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
     }
 
     function test_frozenDebtCanBeRepaidButFrozenCollateralCannotBeResupplied() external {
-        _freeze(DEBT);
+        _setReserveFlag(DEBT, ReserveFlagsMap.FROZEN_MASK);
         assertTrue(protector.quoteInputs().canQuote);
-        _freeze(COLLATERAL);
+        _setReserveFlag(COLLATERAL, ReserveFlagsMap.FROZEN_MASK);
+        assertFalse(protector.quoteInputs().canQuote);
+    }
+
+    function testFuzz_pausedReserveBlocksQuote(bool debtSide) external {
+        _setReserveFlag(debtSide ? DEBT : COLLATERAL, ReserveFlagsMap.PAUSED_MASK);
+        assertFalse(protector.quoteInputs().canQuote);
+    }
+
+    function testFuzz_inactiveOrHaltedHubReserveBlocksQuote(bool debtSide, bool halted) external {
+        uint256 id = debtSide ? DEBT : COLLATERAL;
+        IHub.SpokeConfig memory cfg = IHub(hub).getSpokeConfig(id, spoke);
+        cfg.active = halted;
+        cfg.halted = halted;
+        vm.mockCall(hub, abi.encodeCall(IHub.getSpokeConfig, (id, spoke)), abi.encode(cfg));
         assertFalse(protector.quoteInputs().canQuote);
     }
 
@@ -361,7 +388,8 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
         handler = new AavePositionProtection();
         ComposableCoW registry = new ComposableCoW(address(settlement));
         router = new FlashLoanRouter(ICowSettlement(address(settlement)));
-        factory = new AaveV4PositionProtectorFactory(
+        factory = new AaveV4PositionProtectorFactory();
+        deps = AaveV4PositionProtectorFactory.Dependencies(
             handler,
             registry,
             settlement,
@@ -370,9 +398,9 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
             IGiverPositionManager(giver),
             ITakerPositionManager(taker)
         );
-        predictedProtector = factory.predict(borrower);
+        predictedProtector = factory.predict(borrower, deps);
         vm.prank(borrower);
-        protector = factory.deploy();
+        protector = factory.deploy(deps);
 
         vm.mockCall(lender, abi.encodeCall(IPool.FLASHLOAN_PREMIUM_TOTAL, ()), abi.encode(5));
         _register(spoke, COLLATERAL, DEBT, 1 ether, 1500e6);
@@ -466,9 +494,9 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
         );
     }
 
-    function _freeze(uint256 id) private {
+    function _setReserveFlag(uint256 id, uint8 flag) private {
         ISpoke.Reserve memory reserve = ISpoke(spoke).getReserve(id);
-        reserve.flags = ReserveFlags.wrap(ReserveFlags.unwrap(reserve.flags) | ReserveFlagsMap.FROZEN_MASK);
+        reserve.flags = ReserveFlags.wrap(ReserveFlags.unwrap(reserve.flags) | flag);
         vm.mockCall(spoke, abi.encodeCall(ISpoke.getReserve, (id)), abi.encode(reserve));
     }
 

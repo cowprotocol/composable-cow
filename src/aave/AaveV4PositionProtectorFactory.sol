@@ -12,52 +12,45 @@ import {ComposableCoW} from "../ComposableCoW.sol";
 import {IConditionalOrder} from "../interfaces/IConditionalOrder.sol";
 import {AaveV4PositionProtector} from "./AaveV4PositionProtector.sol";
 
-/// @notice Deploys one V4 Protector per borrower with fixed protocol dependencies.
+/// @notice Deploys one V4 Protector per borrower and dependency configuration.
 contract AaveV4PositionProtectorFactory {
-    IConditionalOrder private immutable handler;
-    ComposableCoW private immutable registry;
-    GPv2Settlement private immutable settlement;
-    IPool private immutable flashLender;
-    IFlashLoanRouter private immutable router;
-    IGiverPositionManager private immutable giver;
-    ITakerPositionManager private immutable taker;
-
-    constructor(
-        IConditionalOrder handler_,
-        ComposableCoW registry_,
-        GPv2Settlement settlement_,
-        IPool flashLender_,
-        IFlashLoanRouter router_,
-        IGiverPositionManager giver_,
-        ITakerPositionManager taker_
-    ) {
-        handler = handler_;
-        registry = registry_;
-        settlement = settlement_;
-        flashLender = flashLender_;
-        router = router_;
-        giver = giver_;
-        taker = taker_;
+    struct Dependencies {
+        IConditionalOrder handler;
+        ComposableCoW registry;
+        GPv2Settlement settlement;
+        IPool flashLender;
+        IFlashLoanRouter router;
+        IGiverPositionManager giver;
+        ITakerPositionManager taker;
     }
 
-    /// @notice Returns the caller's Protector, deploying it on first use.
-    function deploy() external returns (AaveV4PositionProtector) {
-        bytes memory initCode = _initCode(msg.sender);
+    /// @notice Returns the caller's Protector for these dependencies, deploying it on first use.
+    function deploy(Dependencies calldata deps) external returns (AaveV4PositionProtector) {
+        bytes memory initCode = _initCode(msg.sender, deps);
         address protector = Create2.computeAddress(0, keccak256(initCode));
         if (protector.code.length == 0) protector = Create2.deploy(0, 0, initCode);
         return AaveV4PositionProtector(protector);
     }
 
     /// @notice Returns the borrower's Protector address before or after deployment.
-    function predict(address borrower) external view returns (address) {
-        return Create2.computeAddress(0, keccak256(_initCode(borrower)));
+    function predict(address borrower, Dependencies calldata deps) external view returns (address) {
+        return Create2.computeAddress(0, keccak256(_initCode(borrower, deps)));
     }
 
-    function _initCode(address borrower) private view returns (bytes memory) {
+    function _initCode(address borrower, Dependencies calldata deps) private pure returns (bytes memory) {
         // The borrower in the constructor arguments already distinguishes CREATE2 addresses.
         return bytes.concat(
             type(AaveV4PositionProtector).creationCode,
-            abi.encode(handler, registry, settlement, flashLender, router, borrower, giver, taker)
+            abi.encode(
+                deps.handler,
+                deps.registry,
+                deps.settlement,
+                deps.flashLender,
+                deps.router,
+                borrower,
+                deps.giver,
+                deps.taker
+            )
         );
     }
 }

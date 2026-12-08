@@ -359,16 +359,16 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
             config.debtToken.balanceOf(address(this)) >= debtBeforeSwap + terms.buyAmount, UnexpectedTokenMovement()
         );
 
-        // Any unused relayer allowance is unsold collateral to restore.
+        // The allowance left after the sale equals the unsold collateral.
         uint256 unused = collateral.allowance(address(this), VAULT_RELAYER);
         if (unused == 0) {
             return withdrawn;
         }
 
-        // Revoke the remaining approval before restoring collateral.
+        // Revoke the remaining approval before refunding the unsold tokens.
         collateral.forceApprove(VAULT_RELAYER, 0);
-        uint256 restored = _restoreCollateral(config, unused);
-        return withdrawn > restored ? withdrawn - restored : 0;
+        uint256 refunded = _refundUnusedCollateral(config, unused);
+        return withdrawn > refunded ? withdrawn - refunded : 0;
     }
 
     /// @notice Converts the oracle price and allowed discount into a debt-to-collateral exchange rate.
@@ -432,14 +432,14 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         require(signature.length != 0, InvalidLoan());
     }
 
-    /// @notice Restores unused collateral and returns the measured position credit or wallet refund, bounded by the unused amount.
+    /// @notice Refunds unsold collateral and returns the measured position credit or wallet refund, bounded by the unused amount.
     /// @param settings Market and token pair for the current rule.
     /// @param amount Unsold collateral in underlying base units.
-    /// @return restored Credit to the position or borrower wallet in underlying base units.
-    function _restoreCollateral(PositionProtectionConfig storage settings, uint256 amount)
+    /// @return refunded Credit to the position or borrower wallet in underlying base units.
+    function _refundUnusedCollateral(PositionProtectionConfig storage settings, uint256 amount)
         internal
         virtual
-        returns (uint256 restored);
+        returns (uint256 refunded);
 
     /// @notice Withdraws the maximum sale amount and returns the actual debit to the borrower's collateral.
     /// @param settings Market and token pair for the current rule.
