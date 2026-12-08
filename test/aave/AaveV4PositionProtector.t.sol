@@ -19,6 +19,7 @@ import {ReserveFlagsMap} from "aave-v4/src/spoke/libraries/ReserveFlagsMap.sol";
 import {ICowSettlement, FlashLoanRouter} from "../../lib/flash-loan-router/src/FlashLoanRouter.sol";
 import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol";
 import {AaveV4PositionProtector} from "../../src/aave/AaveV4PositionProtector.sol";
+import {AaveV4PositionProtectorFactory} from "../../src/aave/AaveV4PositionProtectorFactory.sol";
 import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
 import {IConditionalOrder} from "../../src/interfaces/IConditionalOrder.sol";
 import {ComposableCoW} from "../../src/ComposableCoW.sol";
@@ -43,6 +44,22 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
     address private lender;
     AaveV4PositionProtector private protector;
     address private predictedProtector;
+    AaveV4PositionProtectorFactory private factory;
+
+    function test_factoryReturnsExistingProtectorAndSeparatesBorrowers() external {
+        vm.prank(borrower);
+        assertEq(address(factory.deploy()), address(protector));
+
+        address other = makeAddr("second borrower");
+        address predicted = factory.predict(other);
+        assertTrue(predicted != address(protector));
+        assertEq(predicted.code.length, 0);
+        vm.prank(other);
+        AaveV4PositionProtector second = factory.deploy();
+        assertEq(address(second), predicted);
+        assertEq(second.borrower(), other);
+        assertEq(factory.predict(borrower), address(protector));
+    }
 
     function test_switchSpokeAndPairKeepsBorrowersPredictedProtector() external {
         assertEq(address(protector), predictedProtector);
@@ -308,21 +325,12 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
         handler = new AavePositionProtection();
         ComposableCoW registry = new ComposableCoW(address(settlement));
         router = new FlashLoanRouter(ICowSettlement(address(settlement)));
-        bytes32 salt = keccak256(abi.encode(borrower));
-        bytes memory initCode = abi.encodePacked(
-            type(AaveV4PositionProtector).creationCode,
-            abi.encode(handler, registry, lender, router, borrower, giver, taker)
+        factory = new AaveV4PositionProtectorFactory(
+            handler, registry, IPool(lender), router, IGiverPositionManager(giver), ITakerPositionManager(taker)
         );
-        predictedProtector = computeCreate2Address(salt, keccak256(initCode), address(this));
-        protector = new AaveV4PositionProtector{salt: salt}(
-            handler,
-            registry,
-            IPool(lender),
-            router,
-            borrower,
-            IGiverPositionManager(giver),
-            ITakerPositionManager(taker)
-        );
+        predictedProtector = factory.predict(borrower);
+        vm.prank(borrower);
+        protector = factory.deploy();
 
         vm.mockCall(lender, abi.encodeCall(IPool.FLASHLOAN_PREMIUM_TOTAL, ()), abi.encode(5));
         _register(spoke, COLLATERAL, DEBT, 1 ether, 1500e6);
