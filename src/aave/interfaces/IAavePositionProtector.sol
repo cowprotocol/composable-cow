@@ -9,12 +9,10 @@ interface IAavePositionProtector {
     enum LoanPhase {
         /// @notice No loan is in progress.
         Idle,
-        /// @notice The Protector is waiting for the lender callback.
-        Borrowing,
-        /// @notice CoW can verify the order authorized for this loan.
-        Settling,
-        /// @notice The lender can collect repayment.
-        Repaying
+        /// @notice A flash loan is in progress. Its callback commitment can be consumed once.
+        InLoan,
+        /// @notice Only Settlement may verify the selected trade while the router is executing it.
+        Settling
     }
 
     /// @notice The balances and Aave settings used to check and quote a position.
@@ -56,25 +54,25 @@ interface IAavePositionProtector {
         /// @notice The rule is registered and its expiry has not passed.
         bool active;
         /// @notice The borrower's health factor is at or below the trigger, even if a fill is unavailable.
-        bool isTriggered;
+        bool needsProtection;
         /// @notice The position, permissions and market allow a quote at this block.
         bool canQuote;
-        /// @notice Number of decimals used by the collateral token.
-        uint8 collateralDecimals;
-        /// @notice Number of decimals used by the debt token.
-        uint8 debtDecimals;
-        /// @notice Pool that lends the chosen debt token for settlement.
-        address flashLender;
         /// @notice Market, token pair, and protection limits selected by the borrower.
         PositionProtectionConfig config;
         /// @notice Live Aave position and withdrawal permission used to assess this rule.
         Position position;
-        /// @notice Flash loan premium in basis points at the quoted block.
-        uint128 flashLoanFeeBps;
         /// @notice Oracle price of one whole collateral token in market reference units.
         uint256 collateralOraclePrice;
+        /// @notice Number of decimals used by the collateral token.
+        uint8 collateralDecimals;
         /// @notice Oracle price of one whole debt token in the same market reference units.
         uint256 debtOraclePrice;
+        /// @notice Number of decimals used by the debt token.
+        uint8 debtDecimals;
+        /// @notice Pool that lends the chosen debt token for settlement.
+        address flashLender;
+        /// @notice Flash loan premium in basis points at the quoted block.
+        uint128 flashLoanFeeBps;
     }
 
     /// @notice A CoW fill reduced the borrower's debt and satisfied the rule.
@@ -121,12 +119,12 @@ interface IAavePositionProtector {
 
     /// @notice Settles the CoW order after Aave sends the flash loan and sets aside the loan repayment.
     /// @param asset Debt token Aave lent.
-    /// @param amount Amount Aave lent before fees.
+    /// @param principal Amount Aave lent before fees.
     /// @param premium Fee Aave charged for this loan.
     /// @param initiator Account that requested the loan from Aave.
     /// @param data Authenticated loan context including the original router callback.
     /// @return accepted True when Aave can collect the loan and its fee.
-    function executeOperation(address asset, uint256 amount, uint256 premium, address initiator, bytes calldata data)
+    function executeOperation(address asset, uint256 principal, uint256 premium, address initiator, bytes calldata data)
         external
         returns (bool accepted);
 

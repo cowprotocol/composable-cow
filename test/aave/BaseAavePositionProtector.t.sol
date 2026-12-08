@@ -2,7 +2,8 @@
 pragma solidity ^0.8.30;
 
 import {IERC20 as OZToken} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {IPool} from "aave-v3-origin/contracts/interfaces/IPool.sol";
+import {CoWSettlement} from "../../src/vendored/CoWSettlement.sol";
+import {IAaveFlashLender} from "../../src/vendored/IAaveFlashLender.sol";
 import {GPv2AllowListAuthentication} from "cowprotocol/contracts/GPv2AllowListAuthentication.sol";
 import {
     GPv2Settlement,
@@ -13,8 +14,7 @@ import {
     IERC20
 } from "cowprotocol/contracts/GPv2Settlement.sol";
 
-import {FlashLoanRouter, Loan, ICowSettlement, IBorrower} from "../../lib/flash-loan-router/src/FlashLoanRouter.sol";
-import {IERC20 as RouterToken} from "../../lib/flash-loan-router/src/vendored/IERC20.sol";
+import {IFlashLoanRouter, Loan} from "../../src/vendored/IFlashLoanRouter.sol";
 import {BaseAavePositionProtector} from "../../src/aave/BaseAavePositionProtector.sol";
 import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
 import {ComposableCoW} from "../../src/ComposableCoW.sol";
@@ -31,15 +31,28 @@ contract TestMarketProtector is BaseAavePositionProtector {
         IConditionalOrder handler,
         ComposableCoW registry,
         GPv2Settlement settlement,
-        FlashLoanRouter router,
+        IFlashLoanRouter router,
         address owner
-    ) BaseAavePositionProtector(handler, registry, settlement, IPool(msg.sender), router, owner) {}
+    )
+        BaseAavePositionProtector(
+            handler,
+            registry,
+            CoWSettlement(address(settlement)),
+            IAaveFlashLender(msg.sender),
+            router,
+            owner
+        )
+    {}
 
     function _position(PositionProtectionConfig storage settings) internal view override returns (Position memory p) {
         p.debt = debt;
         p.healthFactor = _healthFactor(settings.market);
         p.collateralBalance = settings.collateralToken.balanceOf(BORROWER);
         p.allowance = settings.collateralToken.allowance(BORROWER, address(this));
+    }
+
+    function _marketAllowsQuote(Position memory position) internal pure override returns (bool) {
+        return position.debt != 0 && position.allowance != 0;
     }
 
     function _debtBalance(PositionProtectionConfig storage) internal view override returns (uint256) {
@@ -59,7 +72,7 @@ contract TestMarketProtector is BaseAavePositionProtector {
         return (1, 1, 18, 18);
     }
 
-    function _repayDebt(PositionProtectionConfig storage settings, uint256 amount) internal override {
+    function _repayPositionDebt(PositionProtectionConfig storage settings, uint256 amount) internal override {
         debt -= amount;
         require(settings.debtToken.transfer(address(FLASH_LENDER), amount));
     }
@@ -86,14 +99,16 @@ contract TestMarketProtector is BaseAavePositionProtector {
 contract BaseAavePositionProtectorTest is CoWProtocol {
     AavePositionProtection private immutable handler = new AavePositionProtection();
     ComposableCoW private registry;
-    FlashLoanRouter private router;
+    IFlashLoanRouter private router;
     TestMarketProtector private protector;
+    bool private repeatLenderCallback;
     address private immutable borrower = makeAddr("borrower");
 
     function setUp() public override {
         super.setUp();
         registry = new ComposableCoW(address(settlement));
-        router = new FlashLoanRouter(ICowSettlement(address(settlement)));
+        // Deploy the mainnet creation bytecode with the local Settlement as its constructor argument.
+        router = IFlashLoanRouter(deployCode("./test/vendored/FlashLoanRouter.json", abi.encode(settlement)));
         GPv2AllowListAuthentication allowList = GPv2AllowListAuthentication(address(settlement.authenticator()));
         vm.prank(admin.addr);
         allowList.addSolver(address(router));
@@ -116,6 +131,66 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
             })
         );
         vm.stopPrank();
+    }
+
+    function test_quoteNeedsProtectionEvenWhenMarketCannotQuote() public {
+        vm.mockCall(
+            address(this),
+            abi.encodeWithSelector(IAaveFlashLender.FLASHLOAN_PREMIUM_TOTAL.selector),
+            abi.encode(uint128(5))
+        );
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
+        assertTrue(inputs.active && inputs.needsProtection && inputs.canQuote);
+        assertEq(inputs.flashLoanFeeBps, 5);
+
+        // The collateral and health factor stay the same when the borrower revokes approval.
+        vm.prank(borrower);
+        token0.approve(address(protector), 0);
+        inputs = protector.quoteInputs();
+        assertTrue(inputs.active && inputs.needsProtection);
+        assertFalse(inputs.canQuote);
+        assertEq(inputs.flashLender, address(0));
+
+        inputs.config.triggerHF = 1.05 ether;
+        vm.prank(borrower);
+        protector.registerProtection(inputs.config);
+        inputs = protector.quoteInputs();
+        assertTrue(inputs.active);
+        assertFalse(inputs.needsProtection);
+        assertFalse(inputs.canQuote);
+    }
+
+    function test_expiredRuleCanStillBeRemovedFromRegistry() public {
+        vm.startPrank(borrower);
+        token0.approve(address(protector), 0);
+        IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
+        settings.expiry = uint32(block.timestamp + 1);
+        protector.registerProtection(settings);
+        vm.warp(settings.expiry);
+
+        bytes32 key = registry.hash(IConditionalOrder.ConditionalOrderParams(handler, 0, ""));
+        assertFalse(protector.quoteInputs().active);
+        assertTrue(registry.singleOrders(address(protector), key));
+        protector.cancel();
+        protector.cancel();
+        assertFalse(registry.singleOrders(address(protector), key));
+        vm.stopPrank();
+    }
+
+    function test_lenderMustCallBackExactlyOnce() public {
+        GPv2Trade.Data[] memory trades = new GPv2Trade.Data[](1);
+        trades[0] = _trade(0);
+        GPv2Interaction.Data[][3] memory interactions;
+
+        vm.mockCall(address(this), abi.encodeWithSelector(IAaveFlashLender.flashLoanSimple.selector), bytes(""));
+        vm.expectRevert(IAavePositionProtector.InvalidLoan.selector);
+        _fill(trades, interactions);
+
+        vm.clearMockedCalls();
+        repeatLenderCallback = true;
+        vm.expectRevert(IAavePositionProtector.InvalidLoan.selector);
+        _fill(trades, interactions);
+        assertEq(token0.balanceOf(borrower), 100);
     }
 
     function test_routedFillReturnsPriceImprovementAndChecksCaller() public {
@@ -169,6 +244,9 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     function flashLoanSimple(address receiver, address asset, uint256 amount, bytes calldata data, uint16) external {
         require(IERC20(asset).transfer(receiver, amount));
         require(IAavePositionProtector(receiver).executeOperation(asset, amount, 0, msg.sender, data));
+        if (repeatLenderCallback) {
+            require(IAavePositionProtector(receiver).executeOperation(asset, amount, 0, msg.sender, data));
+        }
         require(IERC20(asset).transferFrom(receiver, address(this), amount));
     }
 
@@ -209,7 +287,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         (prices[0], prices[1]) = (2, 1);
         bytes memory batch = abi.encodeCall(GPv2Settlement.settle, (tokens, prices, trades, interactions));
         Loan.Data[] memory loans = new Loan.Data[](1);
-        loans[0] = Loan.Data(50, IBorrower(address(protector)), address(this), RouterToken(address(token1)));
+        loans[0] = Loan.Data(50, address(protector), address(this), address(token1));
         vm.prank(solver.addr);
         router.flashLoanAndSettle(loans, batch);
     }
