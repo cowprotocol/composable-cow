@@ -19,7 +19,6 @@ import {ISpoke, ReserveFlags} from "aave-v4/src/spoke/interfaces/ISpoke.sol";
 import {IFlashLoanRouter} from "../../lib/flash-loan-router/src/interface/IFlashLoanRouter.sol";
 import {ComposableCoW} from "../ComposableCoW.sol";
 import {IConditionalOrder} from "../interfaces/IConditionalOrder.sol";
-
 import {BaseAavePositionProtector} from "./BaseAavePositionProtector.sol";
 
 /// @notice Protects one collateral and debt pair on a Spoke selected by the borrower.
@@ -27,15 +26,16 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
     using ReserveConfiguration for DataTypes.ReserveConfigurationMap;
     using SafeERC20 for IERC20;
 
-    /// @notice Giver rejected a refund for a reason other than a full cap or a zero-share deposit.
-    error ResupplyFailed(bytes reason);
-
     /// @notice Position manager that repays the borrower's debt.
-    IGiverPositionManager private immutable GIVER;
-    /// @notice Position manager that withdraws approved collateral from the borrower.
-    ITakerPositionManager private immutable TAKER;
+    IGiverPositionManager internal immutable GIVER;
 
+    /// @notice Position manager that withdraws approved collateral from the borrower.
+    ITakerPositionManager internal immutable TAKER;
+
+    /// @notice Reserve on the registered Spoke whose collateral the borrower allows this Protector to sell.
     uint256 public collateralReserveId;
+
+    /// @notice Reserve on the registered Spoke whose debt this Protector repays for the borrower.
     uint256 public debtReserveId;
 
     constructor(
@@ -70,17 +70,22 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         uint64 targetHF,
         uint16 maxOraclePriceDiscountBps,
         uint32 expiry
-    ) external {
-        require(
-            GIVER.isSpokeRegistered(address(spoke)) && TAKER.isSpokeRegistered(address(spoke)), UnsupportedPosition()
-        );
-        IERC20 collateral = IERC20(spoke.getReserve(collateralId).underlying);
-        IERC20 debt = IERC20(spoke.getReserve(debtId).underlying);
+    ) public {
+        // Each manager must support the Spoke and have the borrower's permission to act on it.
+        require(_managerEnabled(spoke, address(GIVER)) && _managerEnabled(spoke, address(TAKER)), UnsupportedPosition());
+
         collateralReserveId = collateralId;
         debtReserveId = debtId;
+
         super.registerProtection(
             PositionProtectionConfig(
-                address(spoke), expiry, collateral, triggerHF, debt, targetHF, maxOraclePriceDiscountBps
+                address(spoke),
+                expiry,
+                IERC20(spoke.getReserve(collateralId).underlying),
+                triggerHF,
+                IERC20(spoke.getReserve(debtId).underlying),
+                targetHF,
+                maxOraclePriceDiscountBps
             )
         );
     }
@@ -88,18 +93,32 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
     /// @inheritdoc BaseAavePositionProtector
     /// @dev This overload updates the policy for the selected reserves. Use the reserve-ID overload to change the pair.
     function registerProtection(PositionProtectionConfig memory settings) public override {
+        // This entry point has no reserve IDs, so it can only update the already selected pair.
         require(
             settings.market == config.market && settings.collateralToken == config.collateralToken
                 && settings.debtToken == config.debtToken,
             UnsupportedPosition()
         );
-        super.registerProtection(settings);
+        registerProtection(
+            ISpoke(settings.market),
+            collateralReserveId,
+            debtReserveId,
+            settings.triggerHF,
+            settings.targetHF,
+            settings.maxOraclePriceDiscountBps,
+            settings.expiry
+        );
     }
 
     /// @inheritdoc BaseAavePositionProtector
     function _repayDebt(PositionProtectionConfig storage config, uint256 repayment) internal override {
+        // Let Giver pull at most the amount being repaid.
         config.debtToken.forceApprove(address(GIVER), repayment);
+
+        // Apply the payment to the borrower's selected debt reserve.
         GIVER.repayOnBehalfOf(config.market, debtReserveId, repayment, BORROWER);
+
+        // Giver caps the payment at the outstanding debt. Revoke any unspent approval.
         if (config.debtToken.allowance(address(this), address(GIVER)) != 0) {
             config.debtToken.forceApprove(address(GIVER), 0);
         }
@@ -113,10 +132,13 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
     {
         uint256 allowance = _withdrawAllowance(config.market);
         uint256 beforeAssets = _collateralBalance(config);
+
         (, uint256 received) = TAKER.withdrawOnBehalfOf(config.market, collateralReserveId, amount, BORROWER);
+
+        // The Spoke caps the payout at the value of the remaining shares. The order needs the full amount.
         if (received != amount) revert UnexpectedTokenMovement();
 
-        // A share burn can debit slightly more supplied assets than the underlying sent by Taker.
+        // Burning shares rounds up. Check what the borrower lost against their pre-withdrawal allowance.
         spent = beforeAssets - _collateralBalance(config);
         if (spent > allowance) revert InsufficientCollateralAllowance();
     }
@@ -129,12 +151,27 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
     {
         IERC20 collateral = config.collateralToken;
         uint256 suppliedBefore = _collateralBalance(config);
-        if (_resupply(config.market, collateral, amount)) {
+        collateral.forceApprove(address(GIVER), amount);
+        try GIVER.supplyOnBehalfOf(config.market, collateralReserveId, amount, BORROWER) returns (
+            uint256, uint256 assets
+        ) {
+            // The deposit must account for every unsold token.
+            require(assets == amount, UnexpectedTokenMovement());
+            collateral.forceApprove(address(GIVER), 0);
+            // Credit only the value added to the borrower's position, capped at the amount returned.
             return Math.min(_collateralBalance(config) - suppliedBefore, amount);
+        } catch (bytes memory reason) {
+            // Only a full deposit cap or an amount too small to buy one share permits a wallet refund.
+            require(
+                bytes4(reason) == IHub.AddCapExceeded.selector || bytes4(reason) == IHub.InvalidShares.selector,
+                ResupplyFailed(reason)
+            );
         }
 
+        collateral.forceApprove(address(GIVER), 0);
         uint256 beforeRefund = collateral.balanceOf(BORROWER);
         collateral.safeTransfer(BORROWER, amount);
+        // The wallet must receive the full refund and the failed deposit must leave the position untouched.
         require(
             collateral.balanceOf(BORROWER) - beforeRefund == amount && _collateralBalance(config) == suppliedBefore,
             UnexpectedTokenMovement()
@@ -142,45 +179,36 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         return amount;
     }
 
-    /// @dev Only a deposit cap or a zero-share deposit permits a wallet refund.
-    function _resupply(address market, IERC20 collateral, uint256 amount) private returns (bool supplied) {
-        collateral.forceApprove(address(GIVER), amount);
-        try GIVER.supplyOnBehalfOf(market, collateralReserveId, amount, BORROWER) returns (uint256, uint256 assets) {
-            require(assets == amount, UnexpectedTokenMovement());
-            supplied = true;
-        } catch (bytes memory reason) {
-            require(
-                bytes4(reason) == IHub.AddCapExceeded.selector || bytes4(reason) == IHub.InvalidShares.selector,
-                ResupplyFailed(reason)
-            );
-        }
-        collateral.forceApprove(address(GIVER), 0);
-    }
-
     /// @inheritdoc BaseAavePositionProtector
     function _position(PositionProtectionConfig storage config) internal view override returns (Position memory p) {
         ISpoke spoke = ISpoke(config.market);
         p.healthFactor = _healthFactor(config.market);
 
+        // Reuse the collateral reserve for the eligibility check and the rounding estimate below.
+        ISpoke.Reserve memory collateral = spoke.getReserve(collateralReserveId);
         bool eligible;
-        (eligible, p.collateralFactorBps) = _selectedReserves(spoke);
-        // A fill needs two usable reserves and permission to both repay and withdraw.
+        (eligible, p.collateralFactorBps) = _selectedReserves(spoke, collateral);
+        // Leave the sale balance at zero when either reserve or either manager cannot be used.
         if (!eligible || !_managerEnabled(spoke, address(GIVER)) || !_managerEnabled(spoke, address(TAKER))) return p;
 
-        DataTypes.ReserveConfigurationMap memory lenderConfig = FLASH_LENDER.getConfiguration(address(config.debtToken));
-        // The lender must be able to lend the debt token.
-        if (!lenderConfig.getActive() || lenderConfig.getPaused() || !lenderConfig.getFlashLoanEnabled()) return p;
+        // Aave V4 repayment starts with a flash loan from the V3 lender.
+        if (!_canFlashBorrow(config.debtToken)) return p;
 
         p.debt = _debtBalance(config);
         p.allowance = _withdrawAllowance(config.market);
 
-        // Outside the trigger range, or without debt or permission, there is nothing to sell.
+        // Only expose a sale balance when the loan would be triggered and the borrower permits a withdrawal.
         if (p.debt == 0 || p.allowance == 0 || !_isInTriggerRange(p.healthFactor, config.triggerHF)) return p;
 
         p.collateralBalance = _collateralBalance(config);
-        // Bound the withdrawal debit by the value of one share rounded up.
-        ISpoke.Reserve memory reserve = spoke.getReserve(collateralReserveId);
-        p.collateralDebitBuffer = reserve.hub.previewAddByShares(reserve.assetId, 1);
+        // Leave room for one share of rounding when sizing the sale.
+        p.collateralDebitBuffer = collateral.hub.previewAddByShares(collateral.assetId, 1);
+    }
+
+    /// @dev A V3 reserve permits flash loans only while active, unpaused and enabled for flash borrowing.
+    function _canFlashBorrow(IERC20 asset) internal view returns (bool) {
+        DataTypes.ReserveConfigurationMap memory reserve = FLASH_LENDER.getConfiguration(address(asset));
+        return reserve.getActive() && !reserve.getPaused() && reserve.getFlashLoanEnabled();
     }
 
     /// @inheritdoc BaseAavePositionProtector
@@ -205,10 +233,11 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
 
         collateralPrice = oracle.getReservePrice(collateralReserveId);
         debtPrice = oracle.getReservePrice(debtReserveId);
-        // A missing price cannot establish a minimum sale price.
+
+        // The minimum exchange rate requires a positive price for both tokens.
         if (collateralPrice == 0 || debtPrice == 0) revert InvalidOraclePrice();
 
-        // Scale whole-token prices to the base units used by settlement.
+        // The oracle prices one whole token. Settlement amounts use the base units of each reserve.
         collateralDecimals = spoke.getReserve(collateralReserveId).decimals;
         debtDecimals = spoke.getReserve(debtReserveId).decimals;
     }
@@ -221,44 +250,52 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
     }
 
     /// @notice Checks whether the selected V4 collateral can be withdrawn and the selected debt repaid.
-    /// @return eligible Both reserves permit the operation and the borrower uses them.
+    /// @param spoke Market where the borrower registered the pair.
+    /// @param collateral Current configuration of the selected collateral reserve.
+    /// @return eligible Whether this position and its reserves allow repayment, withdrawal and resupply.
     /// @return collateralFactorBps Collateral factor applied when withdrawal refreshes the position.
-    function _selectedReserves(ISpoke spoke) private view returns (bool eligible, uint16 collateralFactorBps) {
+    function _selectedReserves(ISpoke spoke, ISpoke.Reserve memory collateral)
+        internal
+        view
+        returns (bool eligible, uint16 collateralFactorBps)
+    {
         (bool collateralEnabled,) = spoke.getUserReserveStatus(collateralReserveId, BORROWER);
         (, bool borrowing) = spoke.getUserReserveStatus(debtReserveId, BORROWER);
+        // Both sides must belong to the borrower's active position.
         if (!collateralEnabled || !borrowing) return (false, 0);
 
         ISpoke.UserPosition memory supply = spoke.getUserPosition(collateralReserveId, BORROWER);
+        // Enabling a reserve as collateral does not guarantee that it still holds shares.
         if (supply.suppliedShares == 0) return (false, 0);
-        ISpoke.Reserve memory collateral = spoke.getReserve(collateralReserveId);
+
         collateralFactorBps =
             spoke.getDynamicReserveConfig(collateralReserveId, collateral.dynamicConfigKey).collateralFactor;
         // Current eligibility uses the saved factor. Sizing after withdrawal uses the refreshed factor.
         uint16 savedFactor = supply.dynamicConfigKey == collateral.dynamicConfigKey
             ? collateralFactorBps
             : spoke.getDynamicReserveConfig(collateralReserveId, supply.dynamicConfigKey).collateralFactor;
-        eligible = savedFactor != 0
-            && _canOperateReserve(spoke, collateral, ReserveFlagsMap.PAUSED_MASK | ReserveFlagsMap.FROZEN_MASK)
-            && _canOperateReserve(spoke, spoke.getReserve(debtReserveId), ReserveFlagsMap.PAUSED_MASK);
+        if (savedFactor == 0) return (false, collateralFactorBps);
+
+        // Repayment allows frozen debt. Refunding unsold collateral requires an unfrozen collateral reserve.
+        ISpoke.Reserve memory debt = spoke.getReserve(debtReserveId);
+        uint8 blockedCollateralFlags = ReserveFlagsMap.PAUSED_MASK | ReserveFlagsMap.FROZEN_MASK;
+        eligible = (ReserveFlags.unwrap(collateral.flags) & blockedCollateralFlags) == 0
+            && (ReserveFlags.unwrap(debt.flags) & ReserveFlagsMap.PAUSED_MASK) == 0
+            && _hubAllowsTransfers(spoke, collateral) && _hubAllowsTransfers(spoke, debt);
     }
 
-    function _canOperateReserve(ISpoke spoke, ISpoke.Reserve memory reserve, uint8 blockedFlags)
-        private
-        view
-        returns (bool)
-    {
-        if (ReserveFlags.unwrap(reserve.flags) & blockedFlags != 0) return false;
-        IHub.SpokeConfig memory config = IHub(address(reserve.hub)).getSpokeConfig(reserve.assetId, address(spoke));
-        // A zero add cap still permits withdrawal. Unused collateral can be returned to the borrower.
-        return config.active && !config.halted;
+    /// @dev The Hub must allow this Spoke to move the reserve's assets.
+    function _hubAllowsTransfers(ISpoke spoke, ISpoke.Reserve memory reserve) internal view returns (bool) {
+        IHub.SpokeConfig memory hubConfig = IHub(address(reserve.hub)).getSpokeConfig(reserve.assetId, address(spoke));
+        return hubConfig.active && !hubConfig.halted;
     }
 
-    function _managerEnabled(ISpoke spoke, address manager) private view returns (bool) {
+    function _managerEnabled(ISpoke spoke, address manager) internal view returns (bool) {
         return spoke.isPositionManager(BORROWER, manager)
             && IPositionManagerBase(manager).isSpokeRegistered(address(spoke));
     }
 
-    function _withdrawAllowance(address spoke) private view returns (uint256) {
+    function _withdrawAllowance(address spoke) internal view returns (uint256) {
         return TAKER.withdrawAllowance(spoke, collateralReserveId, BORROWER, address(this));
     }
 }

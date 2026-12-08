@@ -183,7 +183,7 @@ contract AaveV4DebtFirstForkTest is Test {
             abi.encodePacked(IGiverPositionManager.supplyOnBehalfOf.selector),
             abi.encodeWithSignature("Error(string)", "unexpected resupply failure")
         );
-        _assertRollback(_preview(), PRINCIPAL, 0.034 ether, true, AaveV4PositionProtector.ResupplyFailed.selector);
+        _assertRollback(_preview(), PRINCIPAL, 0.034 ether, true, IAavePositionProtector.ResupplyFailed.selector);
     }
 
     function test_ZeroAddCapTargetMissRollsBackWalletRefund() external onFork {

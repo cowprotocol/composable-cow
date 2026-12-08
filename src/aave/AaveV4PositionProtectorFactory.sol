@@ -37,7 +37,7 @@ contract AaveV4PositionProtectorFactory {
         return Create2.computeAddress(0, keccak256(_initCode(borrower, deps)));
     }
 
-    function _initCode(address borrower, Dependencies calldata deps) private pure returns (bytes memory) {
+    function _initCode(address borrower, Dependencies calldata deps) internal pure returns (bytes memory) {
         // The borrower in the constructor arguments already distinguishes CREATE2 addresses.
         return bytes.concat(
             type(AaveV4PositionProtector).creationCode,

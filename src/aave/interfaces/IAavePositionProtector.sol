@@ -118,6 +118,8 @@ interface IAavePositionProtector {
     error DebtNotReduced();
     /// @notice The settlement or repayment moved an unexpected balance or left an allowance.
     error UnexpectedTokenMovement();
+    /// @notice Giver rejected a V4 deposit for a reason other than a full cap or a zero-share refund.
+    error ResupplyFailed(bytes reason);
 
     /// @notice Registers or updates a standing rule, including before the borrower opens a position or grants permission.
     /// @param settings Market, selected reserves and health factor thresholds.

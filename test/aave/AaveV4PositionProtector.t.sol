@@ -211,6 +211,10 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
         vm.startPrank(borrower);
         protector.registerProtection(settings);
         assertEq(protector.quoteInputs().config.targetHF, settings.targetHF);
+        vm.mockCall(spoke, abi.encodeCall(ISpoke.isPositionManager, (borrower, giver)), abi.encode(false));
+        vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
+        protector.registerProtection(settings);
+        vm.mockCall(spoke, abi.encodeCall(ISpoke.isPositionManager, (borrower, giver)), abi.encode(true));
         settings.debtToken = settings.collateralToken;
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
         protector.registerProtection(settings);
@@ -254,17 +258,17 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
         assertTrue(protector.quoteInputs().active);
     }
 
-    function test_registerBeforeManagerPermissionAndWithdrawalApproval() external {
+    function test_registrationRequiresManagerPermissionButAllowsLaterWithdrawalApproval() external {
         vm.startPrank(borrower);
         protector.cancel();
         _setWithdrawalAllowance(0);
         vm.mockCall(spoke, abi.encodeCall(ISpoke.isPositionManager, (borrower, taker)), abi.encode(false));
+        vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
+        _enable(spoke, COLLATERAL, DEBT);
+        vm.mockCall(spoke, abi.encodeCall(ISpoke.isPositionManager, (borrower, taker)), abi.encode(true));
         _enable(spoke, COLLATERAL, DEBT);
         vm.stopPrank();
         assertTrue(protector.quoteInputs().active);
-        assertFalse(protector.quoteInputs().canQuote);
-
-        vm.mockCall(spoke, abi.encodeCall(ISpoke.isPositionManager, (borrower, taker)), abi.encode(true));
         assertFalse(protector.isOrderEligible());
         _setWithdrawalAllowance(0.01 ether);
         assertTrue(protector.quoteInputs().canQuote);

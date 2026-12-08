@@ -408,7 +408,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     /// @notice Extracts the single ERC-1271 trade signature addressed to this protector.
     /// @param callbackData Router payload containing the settlement call and any remaining loans.
     /// @return signature Encoded CoW order and registry payload without the verifier address.
-    function _protectorSignature(bytes calldata callbackData) private view returns (bytes memory signature) {
+    function _protectorSignature(bytes calldata callbackData) internal view returns (bytes memory signature) {
         uint256 remainingLoans = uint256(bytes32(callbackData[:32]));
         uint256 settlementEnd = callbackData.length - remainingLoans * Loan.ENCODED_LOAN_BYTE_SIZE;
         bytes calldata settlementCall = callbackData[32:settlementEnd];
