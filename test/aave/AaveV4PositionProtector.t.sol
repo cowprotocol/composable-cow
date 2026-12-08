@@ -95,6 +95,8 @@ contract AaveV4PositionProtectorTest is CoWProtocol {
         IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
         assertTrue(inputs.active);
         assertTrue(inputs.canQuote);
+        assertEq(protector.collateralReserveId(), DEBT);
+        assertEq(protector.debtReserveId(), OTHER_DEBT);
         assertEq(inputs.config.market, nextSpoke);
         assertEq(address(inputs.config.collateralToken), makeAddr("debt"));
         assertEq(address(inputs.config.debtToken), makeAddr("other debt"));

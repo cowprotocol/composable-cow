@@ -321,7 +321,6 @@ contract AaveV4DebtFirstForkTest is Test {
     function test_MultiAssetWithdrawalRefreshesOtherCollateralFactor() external onFork {
         _enableMulti(1.4 ether);
         uint256 hf = SPOKE.getUserAccountData(borrower).healthFactor;
-        uint256 beforeValue = protector.quoteInputs().otherAdjustedCollateral;
         ISpoke.DynamicReserveConfig memory cfg = SPOKE.getDynamicReserveConfig(1, SPOKE.getReserve(1).dynamicConfigKey);
         cfg.collateralFactor /= 2;
         vm.mockCall(
@@ -337,29 +336,10 @@ contract AaveV4DebtFirstForkTest is Test {
         uint32 latest = SPOKE.addDynamicReserveConfig(1, cfg);
         vm.clearMockedCalls();
         assertEq(SPOKE.getUserAccountData(borrower).healthFactor, hf);
-        uint256 projected = protector.quoteInputs().otherAdjustedCollateral;
-        assertApproxEqAbs(projected * 2, beforeValue, 1);
         vm.prank(borrower);
         SPOKE.withdraw(0, 1e8, borrower);
         assertEq(SPOKE.getUserPosition(1, borrower).dynamicConfigKey, latest);
         assertLt(SPOKE.getUserAccountData(borrower).healthFactor, hf);
-    }
-
-    function test_V4HubCashIsIndependentOfSuppliedCollateral() external onFork {
-        _enableMulti(1.4 ether);
-        ISpoke.Reserve memory weth = SPOKE.getReserve(0);
-        vm.mockCall(
-            address(weth.hub),
-            abi.encodeWithSignature("getAssetLiquidity(uint256)", weth.assetId),
-            abi.encode(0.001 ether)
-        );
-        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
-        uint256 cash = inputs.collateralLiquidity;
-        assertTrue(inputs.canQuote);
-        assertEq(cash, 0.001 ether);
-        assertEq(inputs.position.collateralBalance, SPOKE.getUserSuppliedAssets(0, borrower));
-        assertGt(inputs.position.collateralBalance, cash);
-        assertGt(inputs.position.allowance, cash);
     }
 
     function test_V4InactiveSecondaryDebtBlocksStoredPremiumRefresh() external onFork {
@@ -385,11 +365,8 @@ contract AaveV4DebtFirstForkTest is Test {
         _deactivateSecondaryDebt();
         IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
         assertTrue(inputs.active && inputs.isTriggered);
-        assertFalse(inputs.canQuote);
-        assertEq(inputs.otherAdjustedCollateral, 0);
-        assertEq(inputs.otherDebt, 0);
-        assertEq(inputs.debtRoundingBuffer, 0);
-        assertEq(inputs.collateralLiquidity, 0);
+        assertTrue(inputs.canQuote);
+        _assertRollback(_preview(), PRINCIPAL, 0.034 ether, true, IHub.SpokeNotActive.selector);
     }
 
     function test_V4InactiveSecondaryDebtChecksNewPremiumWhenStoredPremiumIsZero() external onFork {
@@ -402,7 +379,8 @@ contract AaveV4DebtFirstForkTest is Test {
         _deactivateSecondaryDebt();
         _setRisk(0, 200);
         IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
-        assertFalse(inputs.canQuote);
+        assertTrue(inputs.canQuote);
+        _assertRollback(_preview(), PRINCIPAL, 0.034 ether, true, IHub.SpokeNotActive.selector);
         _setRisk(0, 0);
         inputs = protector.quoteInputs();
         assertTrue(inputs.canQuote);

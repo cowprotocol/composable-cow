@@ -154,7 +154,7 @@ A rule authorizes one collateral reserve to repay one debt reserve. Aave calcula
 
 Unsold collateral normally goes back into the borrower's Aave position. If the Hub deposit cap is full or the amount buys zero shares, the Protector refunds the borrower's wallet. The final health-factor check applies in both cases.
 
-Deploy and link the V4 read-only library `AaveV4PositionLens` when building the V4 factory. Its linked address is part of the Protector creation code used for CREATE2 prediction.
+The Protector exposes the selected reserve IDs. Quote sizing must also read the other reserves and available Hub liquidity from Aave at the same block. A positive selected-pair quote check alone cannot guarantee that a withdrawal will succeed.
 
 ## Developers
 

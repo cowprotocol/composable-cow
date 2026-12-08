@@ -85,14 +85,6 @@ interface IAavePositionProtector {
         uint256 collateralOraclePrice;
         /// @notice Oracle price of one whole debt token in the same market reference units.
         uint256 debtOraclePrice;
-        /// @notice Value of other collateral at refreshed collateral factors, in 1e8 oracle units (V4).
-        uint256 otherAdjustedCollateral;
-        /// @notice Value of debt outside the selected reserve, in 1e8 oracle units (V4).
-        uint256 otherDebt;
-        /// @notice Selected debt token base units reserved for repayment rounding (V4).
-        uint256 debtRoundingBuffer;
-        /// @notice Hub cash limits how much collateral can be withdrawn, even when the borrower has supplied more (V4, token base units).
-        uint256 collateralLiquidity;
     }
 
     /// @notice A CoW fill reduced the borrower's debt and satisfied the rule.
