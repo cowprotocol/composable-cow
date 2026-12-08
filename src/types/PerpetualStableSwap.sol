@@ -84,6 +84,10 @@ contract PerpetualStableSwap is BaseConditionalOrder {
         );
     }
 
+    /// @notice Sells the larger normalized token balance, choosing token B on a tie.
+    /// @param owner Account whose balances determine the trade direction.
+    /// @param data Token pair and half-spread for the order.
+    /// @return buySellData Token pair and amounts for this side of the swap.
     function side(address owner, PerpetualStableSwap.Data memory data)
         internal
         view
@@ -111,6 +115,11 @@ contract PerpetualStableSwap is BaseConditionalOrder {
         }
     }
 
+    /// @notice Converts token base units at parity, rounding down when scaling to fewer decimals.
+    /// @param srcToken Token whose decimals define the input units.
+    /// @param srcAmount Amount to convert in source base units.
+    /// @param destToken Token whose decimals define the output units.
+    /// @return destAmount Converted amount in destination base units.
     function convertAmount(IERC20 srcToken, uint256 srcAmount, IERC20 destToken)
         internal
         view

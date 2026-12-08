@@ -29,7 +29,7 @@ contract AavePositionProtectionTest is Test {
         handler.getTradeableOrder(address(this), address(0), 0, "", "");
     }
 
-    function test_rejectsQuotedSaleAboveCapAtTrigger() external {
+    function test_rejectsQuotedSaleAboveAllowanceAtTrigger() external {
         AavePositionProtection.Quote memory q = _quote();
         q.sellAmount = 1 ether + 1;
         vm.expectRevert(
