@@ -386,6 +386,10 @@ contract AaveV4DebtFirstForkTest is Test {
         IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
         assertTrue(inputs.active && inputs.isTriggered);
         assertFalse(inputs.canQuote);
+        assertEq(inputs.otherAdjustedCollateral, 0);
+        assertEq(inputs.otherDebt, 0);
+        assertEq(inputs.debtRoundingBuffer, 0);
+        assertEq(inputs.collateralLiquidity, 0);
     }
 
     function test_V4InactiveSecondaryDebtChecksNewPremiumWhenStoredPremiumIsZero() external onFork {

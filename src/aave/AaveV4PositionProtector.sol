@@ -104,7 +104,12 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         AaveV4PositionLens.PortfolioValues memory values = AaveV4PositionLens.otherPositionValues(
             ISpoke(inputs.config.market), BORROWER, collateralReserveId, debtReserveId, inputs.position.allowance
         );
-        inputs.canQuote = values.canWithdraw;
+        // Other debt on the Spoke can block withdrawal even when the selected pair is eligible.
+        if (!values.canWithdraw) {
+            inputs.canQuote = false;
+            return inputs;
+        }
+
         inputs.otherAdjustedCollateral = values.otherAdjustedCollateral;
         inputs.otherDebt = values.otherDebt;
         inputs.debtRoundingBuffer = values.debtRoundingBuffer;
