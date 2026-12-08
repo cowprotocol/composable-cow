@@ -2,6 +2,7 @@
 pragma solidity ^0.8.30;
 
 import {Create2} from "@openzeppelin/contracts/utils/Create2.sol";
+import {GPv2Settlement} from "cowprotocol/contracts/GPv2Settlement.sol";
 import {IPool} from "aave-v3-origin/contracts/interfaces/IPool.sol";
 import {IGiverPositionManager} from "aave-v4/src/position-manager/interfaces/IGiverPositionManager.sol";
 import {ITakerPositionManager} from "aave-v4/src/position-manager/interfaces/ITakerPositionManager.sol";
@@ -13,9 +14,9 @@ import {AaveV4PositionProtector} from "./AaveV4PositionProtector.sol";
 
 /// @notice Deploys one V4 Protector per borrower with fixed protocol dependencies.
 contract AaveV4PositionProtectorFactory {
-    AaveV4ProtectorCreationCode private immutable codeStore;
     IConditionalOrder private immutable handler;
     ComposableCoW private immutable registry;
+    GPv2Settlement private immutable settlement;
     IPool private immutable flashLender;
     IFlashLoanRouter private immutable router;
     IGiverPositionManager private immutable giver;
@@ -24,14 +25,15 @@ contract AaveV4PositionProtectorFactory {
     constructor(
         IConditionalOrder handler_,
         ComposableCoW registry_,
+        GPv2Settlement settlement_,
         IPool flashLender_,
         IFlashLoanRouter router_,
         IGiverPositionManager giver_,
         ITakerPositionManager taker_
     ) {
-        codeStore = new AaveV4ProtectorCreationCode();
         handler = handler_;
         registry = registry_;
+        settlement = settlement_;
         flashLender = flashLender_;
         router = router_;
         giver = giver_;
@@ -53,13 +55,9 @@ contract AaveV4PositionProtectorFactory {
 
     function _initCode(address borrower) private view returns (bytes memory) {
         // The borrower in the constructor arguments already distinguishes CREATE2 addresses.
-        return bytes.concat(codeStore.get(), abi.encode(handler, registry, flashLender, router, borrower, giver, taker));
-    }
-}
-
-/// @dev Keeps the Protector's creation code outside the factory's size-limited runtime.
-contract AaveV4ProtectorCreationCode {
-    function get() external pure returns (bytes memory) {
-        return type(AaveV4PositionProtector).creationCode;
+        return bytes.concat(
+            type(AaveV4PositionProtector).creationCode,
+            abi.encode(handler, registry, settlement, flashLender, router, borrower, giver, taker)
+        );
     }
 }

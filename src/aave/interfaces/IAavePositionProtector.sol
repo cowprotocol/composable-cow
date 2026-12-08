@@ -5,10 +5,50 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 /// @notice Protects one borrower's position by repaying debt with a collateral sale.
 interface IAavePositionProtector {
+    /// @notice The stage of the flash loan. Only Settling lets CoW verify a fill.
+    enum LoanPhase {
+        /// @notice No loan is in progress.
+        Idle,
+        /// @notice The Protector is waiting for the lender callback.
+        Borrowing,
+        /// @notice CoW can verify the order authorized for this loan.
+        Settling,
+        /// @notice The lender can collect repayment.
+        Repaying
+    }
+
+    /// @notice The three facts settlement needs from the order verified before the loan.
+    struct ValidatedOrder {
+        /// @notice Maximum collateral the order may sell, in collateral base units.
+        uint256 sellLimit;
+        /// @notice Debt tokens the order must buy, in debt token base units.
+        uint256 buyAmount;
+        /// @notice Digest, protector address and order expiry packed as the CoW UID. The digest authorizes the signature and the UID identifies the fill.
+        bytes uid;
+    }
+
+    /// @notice The balances and Aave settings used to check and quote a position.
+    struct Position {
+        /// @notice Outstanding balance of the selected debt, in debt token base units.
+        uint256 debt;
+        /// @notice Collateral factor after withdrawal, in basis points.
+        uint16 collateralFactorBps;
+        /// @notice Collateral the borrower has approved, in collateral base units.
+        uint256 allowance;
+        /// @notice Whole-position health factor, scaled by 1e18.
+        uint256 healthFactor;
+        /// @notice Available selected collateral, in collateral base units.
+        uint256 collateralBalance;
+        /// @notice Additional collateral base units reserved for rounding.
+        uint256 collateralDebitBuffer;
+    }
+
     /// @notice The borrower's selected market and the policy for selling collateral.
     struct PositionProtectionConfig {
         /// @notice The V3 Pool or V4 Spoke holding the position.
         address market;
+        /// @notice Unix expiry timestamp, or zero until the borrower cancels.
+        uint32 expiry;
         /// @notice Reserve asset the borrower authorizes the Protector to sell.
         IERC20 collateralToken;
         /// @notice Start protection at or below this health factor, scaled by 1e18.
@@ -25,10 +65,10 @@ interface IAavePositionProtector {
     struct PositionQuoteData {
         /// @notice The rule is registered and its expiry has not passed.
         bool active;
+        /// @notice The borrower's health factor is at or below the trigger, even if a fill is unavailable.
+        bool isTriggered;
         /// @notice The position, permissions and market allow a quote at this block.
         bool canQuote;
-        /// @notice The factor Aave will apply to the collateral after withdrawal.
-        uint16 collateralFactorBps;
         /// @notice Number of decimals used by the collateral token.
         uint8 collateralDecimals;
         /// @notice Number of decimals used by the debt token.
@@ -37,22 +77,22 @@ interface IAavePositionProtector {
         address flashLender;
         /// @notice Market, token pair, and protection limits selected by the borrower.
         PositionProtectionConfig config;
+        /// @notice Live Aave position and withdrawal permission used to assess this rule.
+        Position position;
         /// @notice Flash loan premium in basis points at the quoted block.
         uint128 flashLoanFeeBps;
-        /// @notice Lesser of the stored collateral cap and current withdrawal permission.
-        uint256 allowance;
-        /// @notice Underlying collateral supplied in the selected reserve, in token base units.
-        uint256 collateralBalance;
-        /// @notice Outstanding debt in the selected reserve, in token base units.
-        uint256 debtAmount;
         /// @notice Oracle price of one whole collateral token in market reference units.
         uint256 collateralOraclePrice;
         /// @notice Oracle price of one whole debt token in the same market reference units.
         uint256 debtOraclePrice;
-        /// @notice Extra collateral Aave may debit due to share rounding.
-        uint256 collateralDebitBuffer;
-        /// @notice Zero means the rule has no expiry.
-        uint32 expiry;
+        /// @notice Value of other collateral at refreshed collateral factors, in 1e8 oracle units (V4).
+        uint256 otherAdjustedCollateral;
+        /// @notice Value of debt outside the selected reserve, in 1e8 oracle units (V4).
+        uint256 otherDebt;
+        /// @notice Selected debt token base units reserved for repayment rounding (V4).
+        uint256 debtRoundingBuffer;
+        /// @notice Available underlying collateral in the Hub, in token base units (V4).
+        uint256 collateralLiquidity;
     }
 
     /// @notice A CoW fill reduced the borrower's debt and satisfied the rule.
@@ -60,7 +100,7 @@ interface IAavePositionProtector {
     /// @param finalHF Health factor after Aave collected the loan repayment, scaled by 1e18.
     event ProtectionUsed(uint256 collateralSpent, uint256 finalHF);
 
-    /// @notice The registry and router must use the same settlement domain, with a configured vault relayer.
+    /// @notice A required deployment address is zero.
     error InvalidDeployment();
     /// @notice Only the borrower can enable or cancel protection.
     error BorrowerOnly();
@@ -74,8 +114,6 @@ interface IAavePositionProtector {
     error IneligibleHealthFactor(uint256 healthFactor);
     /// @notice The borrower's live collateral allowance cannot cover the sale or collateral debit.
     error InsufficientCollateralAllowance();
-    /// @notice The measured collateral debit exceeded the borrower's rule cap.
-    error CollateralCapExceeded();
     /// @notice The router request, Aave callback, or settlement trade does not match the active loan.
     error InvalidLoan();
     /// @notice The Aave oracle returned a zero price for one of the two reserves.
@@ -88,6 +126,14 @@ interface IAavePositionProtector {
     error DebtNotReduced();
     /// @notice The settlement or repayment moved an unexpected balance or left an allowance.
     error UnexpectedTokenMovement();
+
+    /// @notice Registers or updates a standing rule, including before the borrower opens a position or grants permission.
+    /// @param settings Market, selected reserves and health factor thresholds.
+    function registerProtection(PositionProtectionConfig calldata settings) external;
+
+    /// @notice Reads the selected pair and the trigger from the same position snapshot.
+    /// @return inputs Quote data from the active rule and Aave position.
+    function quoteInputs() external view returns (PositionQuoteData memory inputs);
 
     /// @notice Cancels the borrower's position protection rule and removes its ComposableCoW order.
     /// @dev Re-enabling can authorize an unfilled, unexpired order that meets the new settings.
@@ -112,9 +158,6 @@ interface IAavePositionProtector {
     function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData)
         external;
 
-    /// @notice Checks the sell limit against the registered cap and the position against its HF trigger. During settlement, verifies the authorized quote.
-    /// @param sellLimit Maximum collateral the order may sell, in token base units.
-    /// @param quoteHash Hash of the encoded quote used to build the order.
-    /// @return True when the rule permits this order at the current stage of the loan.
-    function isOrderEligible(uint256 sellLimit, bytes32 quoteHash) external view returns (bool);
+    /// @notice Returns whether the Protector permits the handler to build the order.
+    function isOrderEligible() external view returns (bool);
 }

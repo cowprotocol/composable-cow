@@ -97,33 +97,30 @@ contract AaveV4DebtFirstForkTest is Test {
         _enable(1.5 ether, 200);
         _run(saved, PRINCIPAL, 0.034 ether, true);
         assertEq(SETTLEMENT.filledAmount(saved.uid), BUY);
-        assertFalse(_quoteInputs().active);
-        vm.expectRevert(IAavePositionProtector.InvalidRule.selector);
+        assertTrue(protector.quoteInputs().active);
+        vm.expectRevert(IAavePositionProtector.InvalidLoan.selector);
         _run(saved, PRINCIPAL, 0.034 ether, true);
     }
 
-    function test_savedOrderCannotExceedNewCapAfterReenabling() external onFork {
+    function test_savedOrderCannotExceedReducedWithdrawalPermission() external onFork {
         _enable(1.5 ether, 200);
         Fill memory saved = _preview();
         vm.startPrank(borrower);
         protector.cancel();
-        protector.registerProtection(SPOKE, 0, 7, 1.1 ether, 1.5 ether, 200, uint192(SELL_LIMIT - 1), 0);
+        TAKER.approveWithdraw(address(SPOKE), 0, address(protector), SELL_LIMIT - 1);
+        protector.registerProtection(SPOKE, 0, 7, 1.1 ether, 1.5 ether, 200, 0);
         vm.stopPrank();
 
-        vm.expectRevert(
-            abi.encodeWithSelector(IConditionalOrder.PollTryNextBlock.selector, "position or sell limit ineligible")
-        );
+        vm.expectRevert(IAavePositionProtector.InsufficientCollateralAllowance.selector);
         _run(saved, PRINCIPAL, 0.034 ether, true);
         assertEq(SETTLEMENT.filledAmount(saved.uid), 0);
-        assertTrue(_quoteInputs().active);
+        assertTrue(protector.quoteInputs().active);
     }
 
     function test_onlyTheAuthorizedOrderRemainsEligibleDuringSettlement() external onFork {
         _enable(1.5 ether, 200);
         Fill memory fill = _preview();
-        (, ComposableCoW.PayloadStruct memory payload) =
-            abi.decode(fill.signature, (GPv2Order.Data, ComposableCoW.PayloadStruct));
-        preSettlementCall = abi.encodeCall(this.checkEligibilityDuringSettlement, (payload.offchainInput));
+        preSettlementCall = abi.encodeCall(this.checkEligibilityDuringSettlement, (fill.signature));
         _run(fill, PRINCIPAL, 0.034 ether, true);
         assertEq(SETTLEMENT.filledAmount(fill.uid), BUY);
     }
@@ -140,21 +137,31 @@ contract AaveV4DebtFirstForkTest is Test {
         _run(fill, PRINCIPAL, 0.034 ether, true);
 
         assertEq(SETTLEMENT.filledAmount(fill.uid), BUY);
-        assertFalse(REGISTRY.singleOrders(address(protector), REGISTRY.hash(_params())));
+        assertTrue(REGISTRY.singleOrders(address(protector), REGISTRY.hash(_params())));
         assertLt(SPOKE.getUserTotalDebt(7, borrower), debt);
         assertGe(SPOKE.getUserAccountData(borrower).healthFactor, 1.5 ether);
         // Share conversion can round a withdrawal and re-supply by a few wei.
         assertApproxEqAbs(collateral - SPOKE.getUserSuppliedAssets(0, borrower), 0.034 ether, 10);
         _assertBalancesAndAllowances(0);
-        vm.expectRevert(IAavePositionProtector.InvalidRule.selector);
+        vm.expectRevert(IAavePositionProtector.InvalidLoan.selector);
         _run(fill, PRINCIPAL, 0.034 ether, true);
+    }
+
+    function test_unusedCollateralTooSmallForOneShareReturnsToWallet() external onFork {
+        _enable(1.11 ether, 1000);
+        ISpoke.Reserve memory reserve = SPOKE.getReserve(0);
+        assertEq(reserve.hub.previewAddByAssets(reserve.assetId, 1), 0);
+        uint256 beforeRefund = WETH.balanceOf(borrower);
+        _run(_preview(), PRINCIPAL, SELL_LIMIT - 1, true);
+        assertEq(WETH.balanceOf(borrower), beforeRefund + 1);
+        _assertBalancesAndAllowances(0);
     }
 
     function test_ZeroAddCapRefundsWalletAndProtectsPosition() external onFork {
         _enable(1.5 ether, 200);
         _disableCollateralDeposits();
-        assertTrue(_quoteInputs().canQuote);
-        assertTrue(_triggered());
+        assertTrue(protector.quoteInputs().canQuote);
+        assertTrue(protector.quoteInputs().isTriggered);
         Fill memory fill = _preview();
         uint256 debt = SPOKE.getUserTotalDebt(7, borrower);
         uint256 balance = WETH.balanceOf(borrower);
@@ -163,8 +170,8 @@ contract AaveV4DebtFirstForkTest is Test {
         assertEq(SETTLEMENT.filledAmount(fill.uid), BUY);
         assertLt(SPOKE.getUserTotalDebt(7, borrower), debt);
         assertGe(SPOKE.getUserAccountData(borrower).healthFactor, 1.5 ether);
-        assertFalse(_quoteInputs().active);
-        assertFalse(_triggered());
+        assertTrue(protector.quoteInputs().active);
+        assertFalse(protector.quoteInputs().isTriggered);
         _assertBalancesAndAllowances(0);
     }
 
@@ -280,7 +287,7 @@ contract AaveV4DebtFirstForkTest is Test {
         SPOKE.repay(13, 5 ether, borrower);
         vm.stopPrank();
         assertGt(SPOKE.getUserAccountData(borrower).healthFactor, 1.2 ether);
-        assertFalse(_triggered());
+        assertFalse(protector.quoteInputs().isTriggered);
         assertTrue(cheats.revertToState(snapshot));
 
         // Provide the extra buy-side liquidity required by this larger fork fixture.
@@ -303,7 +310,7 @@ contract AaveV4DebtFirstForkTest is Test {
     function test_MultiAssetWithdrawalRefreshesOtherCollateralFactor() external onFork {
         _enableMulti(1.4 ether);
         uint256 hf = SPOKE.getUserAccountData(borrower).healthFactor;
-        (, uint256 beforeValue,,,,,) = protector.portfolioQuoteInputs();
+        uint256 beforeValue = protector.quoteInputs().otherAdjustedCollateral;
         ISpoke.DynamicReserveConfig memory cfg = SPOKE.getDynamicReserveConfig(1, SPOKE.getReserve(1).dynamicConfigKey);
         cfg.collateralFactor /= 2;
         vm.mockCall(
@@ -319,7 +326,7 @@ contract AaveV4DebtFirstForkTest is Test {
         uint32 latest = SPOKE.addDynamicReserveConfig(1, cfg);
         vm.clearMockedCalls();
         assertEq(SPOKE.getUserAccountData(borrower).healthFactor, hf);
-        (, uint256 projected,,,,,) = protector.portfolioQuoteInputs();
+        uint256 projected = protector.quoteInputs().otherAdjustedCollateral;
         assertApproxEqAbs(projected * 2, beforeValue, 1);
         vm.prank(borrower);
         SPOKE.withdraw(0, 1e8, borrower);
@@ -335,12 +342,13 @@ contract AaveV4DebtFirstForkTest is Test {
             abi.encodeWithSignature("getAssetLiquidity(uint256)", weth.assetId),
             abi.encode(0.001 ether)
         );
-        (IAavePositionProtector.PositionQuoteData memory inputs,,,,,, uint256 cash) = protector.portfolioQuoteInputs();
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
+        uint256 cash = inputs.collateralLiquidity;
         assertTrue(inputs.canQuote);
         assertEq(cash, 0.001 ether);
-        assertEq(inputs.collateralBalance, SPOKE.getUserSuppliedAssets(0, borrower));
-        assertGt(inputs.collateralBalance, cash);
-        assertGt(inputs.allowance, cash);
+        assertEq(inputs.position.collateralBalance, SPOKE.getUserSuppliedAssets(0, borrower));
+        assertGt(inputs.position.collateralBalance, cash);
+        assertGt(inputs.position.allowance, cash);
     }
 
     function test_V4InactiveSecondaryDebtBlocksStoredPremiumRefresh() external onFork {
@@ -364,8 +372,8 @@ contract AaveV4DebtFirstForkTest is Test {
         _setRisk(0, 0);
         _setRisk(1, 0);
         _deactivateSecondaryDebt();
-        (IAavePositionProtector.PositionQuoteData memory inputs,,, bool triggered,,,) = protector.portfolioQuoteInputs();
-        assertTrue(inputs.active && triggered);
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
+        assertTrue(inputs.active && inputs.isTriggered);
         assertFalse(inputs.canQuote);
     }
 
@@ -378,10 +386,10 @@ contract AaveV4DebtFirstForkTest is Test {
         assertEq(SPOKE.getUserLastRiskPremium(borrower), 0);
         _deactivateSecondaryDebt();
         _setRisk(0, 200);
-        (IAavePositionProtector.PositionQuoteData memory inputs,,,,,,) = protector.portfolioQuoteInputs();
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
         assertFalse(inputs.canQuote);
         _setRisk(0, 0);
-        (inputs,,,,,,) = protector.portfolioQuoteInputs();
+        inputs = protector.quoteInputs();
         assertTrue(inputs.canQuote);
         _run(_preview(), PRINCIPAL, 0.034 ether, true);
         assertGe(SPOKE.getUserAccountData(borrower).healthFactor, 1.4 ether);
@@ -397,7 +405,7 @@ contract AaveV4DebtFirstForkTest is Test {
         );
     }
 
-    function test_MultiAssetRejectsInactiveCollateralAndUnborrowedDebt() external onFork {
+    function test_canRegisterInactiveCollateralAndUnborrowedDebtButNeitherCanFill() external onFork {
         _enableMulti(1.4 ether);
         vm.startPrank(borrower);
         protector.cancel();
@@ -405,21 +413,33 @@ contract AaveV4DebtFirstForkTest is Test {
         USDC.approve(address(SPOKE), 1e6);
         SPOKE.supply(7, 1e6, borrower);
         TAKER.approveWithdraw(address(SPOKE), 7, address(protector), 1e6);
-        vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
-        protector.registerProtection(SPOKE, 7, 13, 1.2 ether, 1.4 ether, 200, 1e6, 0);
+        protector.registerProtection(SPOKE, 7, 13, 1.2 ether, 1.4 ether, 200, 0);
+        assertTrue(protector.quoteInputs().active);
+        assertFalse(protector.quoteInputs().canQuote);
+        assertFalse(protector.isOrderEligible());
         // This position owes both USDC and GHO, but has never borrowed USDT.
-        vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
-        protector.registerProtection(SPOKE, 0, 8, 1.2 ether, 1.4 ether, 200, 0.001 ether, 0);
+        protector.registerProtection(SPOKE, 0, 8, 1.2 ether, 1.4 ether, 200, 0);
+        assertTrue(protector.quoteInputs().active);
+        assertFalse(protector.quoteInputs().canQuote);
+        assertFalse(protector.isOrderEligible());
         vm.stopPrank();
     }
 
-    function checkEligibilityDuringSettlement(bytes calldata quote) external view {
+    function checkEligibilityDuringSettlement(bytes calldata signature) external view {
         require(msg.sender == address(SETTLEMENT));
         require(SPOKE.getUserAccountData(borrower).healthFactor > 1.1 ether, "repayment must clear the trigger");
-        require(protector.isOrderEligible(SELL_LIMIT, keccak256(quote)), "authorized order");
-        AavePositionProtection.Quote memory changed = abi.decode(quote, (AavePositionProtection.Quote));
-        ++changed.validTo;
-        require(!protector.isOrderEligible(SELL_LIMIT, keccak256(abi.encode(changed))), "different order");
+        require(protector.isOrderEligible(), "handler must remain eligible during the fill");
+        GPv2Order.Data memory order = abi.decode(signature, (GPv2Order.Data));
+        bytes32 digest = GPv2Order.hash(order, SETTLEMENT.domainSeparator());
+        require(
+            protector.isValidSignature(digest, signature) == protector.isValidSignature.selector, "authorized order"
+        );
+
+        ++order.validTo;
+        bytes32 otherDigest = GPv2Order.hash(order, SETTLEMENT.domainSeparator());
+        (bool valid, bytes memory reason) =
+            address(protector).staticcall(abi.encodeCall(protector.isValidSignature, (otherDigest, signature)));
+        require(!valid && bytes4(reason) == IAavePositionProtector.InvalidLoan.selector, "wrong digest");
     }
 
     function setUp() public {
@@ -433,7 +453,7 @@ contract AaveV4DebtFirstForkTest is Test {
         assertEq(LENDER.FLASHLOAN_PREMIUM_TOTAL(), 5);
         borrower = makeAddr("debt-first V4 borrower");
         handler = new AavePositionProtection();
-        protector = new AaveV4PositionProtector(handler, REGISTRY, LENDER, ROUTER, borrower, GIVER, TAKER);
+        protector = new AaveV4PositionProtector(handler, REGISTRY, SETTLEMENT, LENDER, ROUTER, borrower, GIVER, TAKER);
 
         vm.deal(borrower, 0.0706 ether);
         vm.startPrank(borrower);
@@ -477,7 +497,7 @@ contract AaveV4DebtFirstForkTest is Test {
 
     function _enable(uint64 target, uint16 discount) private {
         vm.prank(borrower);
-        protector.registerProtection(SPOKE, 0, 7, 1.1 ether, target, discount, 0.037 ether, 0);
+        protector.registerProtection(SPOKE, 0, 7, 1.1 ether, target, discount, 0);
         uint256 initialHF = SPOKE.getUserAccountData(borrower).healthFactor;
         assertGt(initialHF, 1 ether);
         assertLe(initialHF, 1.1 ether);
@@ -498,29 +518,19 @@ contract AaveV4DebtFirstForkTest is Test {
         SPOKE.setUsingAsCollateral(1, true, borrower);
         SPOKE.borrow(13, 25 ether, borrower);
         TAKER.approveWithdraw(address(SPOKE), 0, address(protector), collateralCap);
-        protector.registerProtection(SPOKE, 0, 7, 1.2 ether, target, 200, collateralCap, 0);
+        protector.registerProtection(SPOKE, 0, 7, 1.2 ether, target, 200, 0);
         vm.stopPrank();
         ISpoke.UserAccountData memory account = SPOKE.getUserAccountData(borrower);
         assertEq(account.activeCollateralCount, 2);
         assertEq(account.borrowCount, 2);
         assertLe(account.healthFactor, 1.2 ether);
-        assertTrue(_quoteInputs().canQuote);
+        assertTrue(protector.quoteInputs().canQuote);
     }
 
     function _logPortfolio() private {
-        (
-            IAavePositionProtector.PositionQuoteData memory inputs,
-            uint256 collateral,
-            uint256 debt,
-            bool triggered,
-            ,
-            uint256 buffer,
-            uint256 liquidity
-        ) = protector.portfolioQuoteInputs();
-        assertTrue(inputs.canQuote && triggered);
-        emit log_named_bytes(
-            "portfolioQuoteInputs", abi.encode(inputs, collateral, debt, triggered, borrower, buffer, liquidity)
-        );
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
+        assertTrue(inputs.canQuote && inputs.isTriggered);
+        emit log_named_bytes("quoteInputs", abi.encode(inputs));
         emit log_named_address("Protector", address(protector));
         emit log_named_uint("Quote timestamp", block.timestamp);
     }
@@ -655,14 +665,6 @@ contract AaveV4DebtFirstForkTest is Test {
         assertEq(WETH.allowance(address(protector), address(GIVER)), 0);
         assertEq(WETH.balanceOf(address(protector)), 0);
         assertEq(USDC.balanceOf(address(protector)), existingUsdc);
-    }
-
-    function _quoteInputs() private view returns (IAavePositionProtector.PositionQuoteData memory inputs) {
-        (inputs,,,,,,) = protector.portfolioQuoteInputs();
-    }
-
-    function _triggered() private view returns (bool triggered) {
-        (,,, triggered,,,) = protector.portfolioQuoteInputs();
     }
 
     function _params() private view returns (IConditionalOrder.ConditionalOrderParams memory) {

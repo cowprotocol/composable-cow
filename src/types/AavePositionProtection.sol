@@ -2,7 +2,8 @@
 pragma solidity ^0.8.30;
 
 import {IAavePositionProtector} from "../aave/interfaces/IAavePositionProtector.sol";
-import {ISpoke} from "aave-v4/src/spoke/interfaces/ISpoke.sol";
+import {ReserveFlagsMap} from "aave-v4/src/spoke/libraries/ReserveFlagsMap.sol";
+import {ISpoke, ReserveFlags} from "aave-v4/src/spoke/interfaces/ISpoke.sol";
 import {IHub} from "aave-v4/src/hub/interfaces/IHub.sol";
 import {SpokeUtils} from "aave-v4/src/spoke/libraries/SpokeUtils.sol";
 import {IPriceOracle} from "aave-v4/src/spoke/interfaces/IPriceOracle.sol";
@@ -42,6 +43,30 @@ contract AavePositionProtection is BaseConditionalOrder {
         uint256 collateralLiquidity;
         /// @notice Whether the other reserves permit a withdrawal at the proposed debit.
         bool canWithdraw;
+    }
+
+    /// @notice Checks whether the selected V4 collateral can be withdrawn and the selected debt repaid.
+    /// @return eligible Both reserves permit the operation and the borrower uses them.
+    /// @return collateralFactorBps Collateral factor applied when withdrawal refreshes the position.
+    function selectedReserves(ISpoke spoke, address borrower, uint256 collateralId, uint256 debtId)
+        external
+        view
+        returns (bool eligible, uint16 collateralFactorBps)
+    {
+        (bool collateralEnabled,) = spoke.getUserReserveStatus(collateralId, borrower);
+        (, bool borrowing) = spoke.getUserReserveStatus(debtId, borrower);
+        if (!collateralEnabled || !borrowing) return (false, 0);
+
+        ISpoke.UserPosition memory supply = spoke.getUserPosition(collateralId, borrower);
+        if (supply.suppliedShares == 0) return (false, 0);
+        ISpoke.Reserve memory collateral = spoke.getReserve(collateralId);
+        collateralFactorBps = spoke.getDynamicReserveConfig(collateralId, collateral.dynamicConfigKey).collateralFactor;
+        // Current eligibility uses the saved factor. Sizing after withdrawal uses the refreshed factor.
+        uint16 savedFactor = supply.dynamicConfigKey == collateral.dynamicConfigKey
+            ? collateralFactorBps
+            : spoke.getDynamicReserveConfig(collateralId, supply.dynamicConfigKey).collateralFactor;
+        eligible = savedFactor != 0 && _canOperateReserve(spoke, collateral, true)
+            && _canOperateReserve(spoke, spoke.getReserve(debtId), false);
     }
 
     /// @notice Values the other assets at their refreshed factors and checks withdrawal constraints.
@@ -91,15 +116,17 @@ contract AavePositionProtection is BaseConditionalOrder {
     {
         // Watchtower must supply a quote.
         if (offchainInput.length == 0) revert IConditionalOrder.PollTryNextBlock("repayment quote required");
+
         Quote memory quote = abi.decode(offchainInput, (Quote));
         require(
             address(quote.sellToken) != address(0) && address(quote.buyToken) != address(0)
                 && quote.sellToken != quote.buyToken && quote.sellAmount != 0 && quote.buyAmount != 0,
             IConditionalOrder.OrderNotValid("invalid repayment quote")
         );
+
+        // The Protector registered this order with ComposableCoW, so it is the order owner.
         require(
-            IAavePositionProtector(owner).isOrderEligible(quote.sellAmount, keccak256(offchainInput)),
-            IConditionalOrder.PollTryNextBlock("position or sell limit ineligible")
+            IAavePositionProtector(owner).isOrderEligible(), IConditionalOrder.PollTryNextBlock("position ineligible")
         );
 
         order = GPv2Order.Data({
@@ -116,6 +143,19 @@ contract AavePositionProtection is BaseConditionalOrder {
             sellTokenBalance: GPv2Order.BALANCE_ERC20,
             buyTokenBalance: GPv2Order.BALANCE_ERC20
         });
+    }
+
+    function _canOperateReserve(ISpoke spoke, ISpoke.Reserve memory reserve, bool collateral)
+        private
+        view
+        returns (bool)
+    {
+        uint8 blockedFlags =
+            collateral ? ReserveFlagsMap.PAUSED_MASK | ReserveFlagsMap.FROZEN_MASK : ReserveFlagsMap.PAUSED_MASK;
+        if (ReserveFlags.unwrap(reserve.flags) & blockedFlags != 0) return false;
+        IHub.SpokeConfig memory config = IHub(address(reserve.hub)).getSpokeConfig(reserve.assetId, address(spoke));
+        // A zero add cap still permits withdrawal. Unused collateral can be returned to the borrower.
+        return config.active && !config.halted;
     }
 
     /// @dev Withdrawal skips all debt Hub premium refreshes only if both old and new premiums are zero.
