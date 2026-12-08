@@ -17,16 +17,6 @@ interface IAavePositionProtector {
         Repaying
     }
 
-    /// @notice The three facts settlement needs from the order verified before the loan.
-    struct ValidatedOrder {
-        /// @notice Maximum collateral the order may sell, in collateral base units.
-        uint256 sellLimit;
-        /// @notice Debt tokens the order must buy, in debt token base units.
-        uint256 buyAmount;
-        /// @notice Digest, protector address and order expiry packed as the CoW UID. The digest authorizes the signature and the UID identifies the fill.
-        bytes uid;
-    }
-
     /// @notice The balances and Aave settings used to check and quote a position.
     struct Position {
         /// @notice Outstanding balance of the selected debt, in debt token base units.
@@ -126,7 +116,7 @@ interface IAavePositionProtector {
     function quoteInputs() external view returns (PositionQuoteData memory inputs);
 
     /// @notice Cancels the borrower's position protection rule and removes its ComposableCoW order.
-    /// @dev Re-enabling can authorize an unfilled, unexpired order that meets the new settings.
+    /// @dev Cancelling an expired or already cancelled rule is allowed. Re-enabling can authorize an unfilled, unexpired order that meets the new settings.
     function cancel() external;
 
     /// @notice Settles the CoW order after Aave sends the flash loan and sets aside the loan repayment.
