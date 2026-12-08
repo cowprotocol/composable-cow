@@ -224,6 +224,11 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
                 && (settings.expiry == 0 || block.timestamp < settings.expiry),
             InvalidRule()
         );
+        require(
+            address(settings.collateralToken) != address(0) && address(settings.debtToken) != address(0)
+                && settings.collateralToken != settings.debtToken,
+            UnsupportedPosition()
+        );
         config = settings;
         composableCoW.create(_orderParams(), true);
     }
