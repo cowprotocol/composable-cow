@@ -92,7 +92,7 @@ interface IAavePositionProtector {
     /// @param finalHF Health factor after Aave collected the loan repayment, scaled by 1e18.
     event ProtectionUsed(uint256 collateralSpent, uint256 finalHF);
 
-    /// @notice The registry and router must use the same settlement domain, with a configured vault relayer.
+    /// @notice A required deployment address is zero.
     error InvalidDeployment();
     /// @notice Only the borrower can enable or cancel protection.
     error BorrowerOnly();
@@ -148,9 +148,6 @@ interface IAavePositionProtector {
     function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData)
         external;
 
-    /// @notice Checks the live withdrawal permission and health factor before borrowing. During settlement, checks the quote verified before repayment.
-    /// @param sellLimit Maximum collateral the order may sell, in token base units.
-    /// @param quoteHash Hash of the encoded quote used to build the order.
-    /// @return True when the rule permits this order at the current stage of the loan.
-    function isOrderEligible(uint256 sellLimit, bytes32 quoteHash) external view returns (bool);
+    /// @notice Returns whether the Protector permits the handler to build the order.
+    function isOrderEligible() external view returns (bool);
 }

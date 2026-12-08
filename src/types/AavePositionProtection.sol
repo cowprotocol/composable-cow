@@ -35,15 +35,17 @@ contract AavePositionProtection is BaseConditionalOrder {
     {
         // Watchtower must supply a quote.
         if (offchainInput.length == 0) revert IConditionalOrder.PollTryNextBlock("repayment quote required");
+
         Quote memory quote = abi.decode(offchainInput, (Quote));
         require(
             address(quote.sellToken) != address(0) && address(quote.buyToken) != address(0)
                 && quote.sellToken != quote.buyToken && quote.sellAmount != 0 && quote.buyAmount != 0,
             IConditionalOrder.OrderNotValid("invalid repayment quote")
         );
+
+        // The Protector registered this order with ComposableCoW, so it is the order owner.
         require(
-            IAavePositionProtector(owner).isOrderEligible(quote.sellAmount, keccak256(offchainInput)),
-            IConditionalOrder.PollTryNextBlock("position or sell limit ineligible")
+            IAavePositionProtector(owner).isOrderEligible(), IConditionalOrder.PollTryNextBlock("position ineligible")
         );
 
         order = GPv2Order.Data({

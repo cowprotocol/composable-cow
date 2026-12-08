@@ -257,12 +257,9 @@ contract ComposableCowPoller is EIP712 {
         return _register(schedule);
     }
 
-    /// @notice Registers the authorized funding schedule.
     /// @dev Rejects overwriting an active schedule because it would make the previous order unfundable.
     ///      Revoke first; funding history is retained to prevent replay.
     ///      A zero owner or handler cannot satisfy `pollFunds`'s `singleOrders` check.
-    /// @param schedule Funding terms authorized by the funder.
-    /// @return id Identifier of the stored schedule.
     function _register(
         ComposableCowPoller.Schedule calldata schedule
     ) internal returns (bytes32 id) {
@@ -367,11 +364,10 @@ contract ComposableCowPoller is EIP712 {
         _revoke(id, funder, owner, authEpoch);
     }
 
-    /// @notice Requires the caller to be `funder`'s CowShed, which implies `funder` authorized the call.
+    /// @dev Requires the caller to be `funder`'s CowShed, which implies `funder` authorized the call.
     ///      The zero check short-circuits before the external call, and is required regardless:
     ///      `address(0)` is the unregistered-schedule sentinel, and `proxyOf(address(0))` is a real
     ///      derivable address that anyone may deploy a shed to.
-    /// @param funder Account whose CoW Shed must be calling.
     function _requireFunderShed(address funder) internal view {
         if (
             funder == address(0) ||
@@ -379,11 +375,7 @@ contract ComposableCowPoller is EIP712 {
         ) revert UnauthorizedShed();
     }
 
-    /// @notice Clears the schedule and increments its `authEpoch`, whether registered or not.
-    /// @param id Schedule identifier to clear.
-    /// @param funder Funder recorded in the revocation event.
-    /// @param owner Order owner recorded in the revocation event.
-    /// @param authEpoch Current epoch, incremented to invalidate earlier signatures.
+    /// @dev Clears the schedule and increments its `authEpoch`, whether registered or not.
     function _revoke(
         bytes32 id,
         address funder,
@@ -395,12 +387,7 @@ contract ComposableCowPoller is EIP712 {
         schedules[id].authEpoch = authEpoch + 1;
     }
 
-    /// @notice Derives the funder-namespaced ID, excluding `authEpoch` and `staticInput`.
-    /// @param funder Account authorizing transfers.
-    /// @param handler Generator of the funded conditional order.
-    /// @param owner Owner of the conditional order.
-    /// @param salt Salt distinguishing orders for this owner and handler.
-    /// @return id Identifier shared across authorization epochs.
+    /// @dev Derives the funder-namespaced ID, excluding `authEpoch` and `staticInput`.
     function _scheduleId(
         address funder,
         IConditionalOrderGenerator handler,
@@ -419,9 +406,6 @@ contract ComposableCowPoller is EIP712 {
     /// @return The params hash. `ComposableCoW` calls this the order's `ctx`, though only for
     ///         single orders: under a merkle root its `ctx` is zero. The poller only funds single
     ///         orders, so the two always coincide here.
-    /// @param handler Generator registered for the order.
-    /// @param salt Salt registered with the handler.
-    /// @param staticInput Exact static input supplied at registration.
     function _paramsHash(
         IConditionalOrderGenerator handler,
         bytes32 salt,

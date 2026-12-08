@@ -283,12 +283,11 @@ contract ComposableCoW is ISafeSignatureVerifier {
     // --- internal functions
 
     /**
-     * @notice Check if the order has been authorised by the owner
+     * Check if the order has been authorised by the owner
      * @dev If `proof.length == 0`, then we use the single order auth
      * @param owner of the order whose authorisation is being checked
      * @param params that uniquely identify the order
      * @param proof to assert that H(params) is in the merkle tree (optional)
-     * @return ctx Hash of the single order, or zero for a Merkle proof.
      */
     function _auth(address owner, IConditionalOrder.ConditionalOrderParams memory params, bytes32[] memory proof)
         internal
@@ -314,13 +313,12 @@ contract ComposableCoW is ISafeSignatureVerifier {
     }
 
     /**
-     * @notice Check whether the owner's swap guard permits the order.
+     * Check the swap guard if the order is restricted or not
      * @param owner who's swap guard to check
      * @param ctx of the order (bytes32(0) if a merkle tree is used, otherwise H(params))
      * @param params that uniquely identify the order
      * @param offchainInput that has been proposed by `sender`
      * @param order GPv2Order.Data that has been proposed by `sender`
-     * @return True if the guard permits the order or the owner has no guard.
      */
     function _guardCheck(
         address owner,

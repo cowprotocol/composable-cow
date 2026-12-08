@@ -44,7 +44,7 @@ library TWAPOrder {
     // --- functions
 
     /**
-     * @notice Reverts if the order is invalid.
+     * @dev revert if the order is invalid
      * @param self The TWAP order to validate
      */
     function validate(Data memory self) internal pure {
@@ -61,7 +61,7 @@ library TWAPOrder {
     }
 
     /**
-     * @notice Generate the `GPv2Order` for the current part of the TWAP order.
+     * @dev Generate the `GPv2Order` for the current part of the TWAP order.
      * @param self The TWAP order to generate the order for.
      * @return order The `GPv2Order` for the current part.
      */
