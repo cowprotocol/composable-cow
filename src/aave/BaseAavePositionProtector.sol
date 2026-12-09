@@ -135,8 +135,8 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         activeSignatureHash = keccak256(trade.signature);
 
         // Save the starting balances to check after repayment.
-        uint256 collateralBefore = settings.collateralToken.balanceOf(address(this));
-        uint256 fundsBefore = settings.debtToken.balanceOf(address(this));
+        uint256 collateralBefore = _balance(settings.collateralToken, address(this));
+        uint256 fundsBefore = _balance(settings.debtToken, address(this));
 
         // Save what Aave must send back.
         bytes memory data = abi.encode(trade.sellAmount, trade.buyAmount, callbackData, fundsBefore);
@@ -151,8 +151,8 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
         // Repayment must leave both starting balances intact and no allowance for Aave.
         require(
-            settings.collateralToken.balanceOf(address(this)) == collateralBefore
-                && settings.debtToken.balanceOf(address(this)) == fundsBefore
+            _balance(settings.collateralToken, address(this)) == collateralBefore
+                && _balance(settings.debtToken, address(this)) == fundsBefore
                 && settings.debtToken.allowance(address(this), lender) == 0,
             UnexpectedTokenMovement()
         );
@@ -206,7 +206,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         }
 
         // Check that the full loan arrived.
-        require(settings.debtToken.balanceOf(address(this)) == originalFunds + principal, UnexpectedTokenMovement());
+        require(_balance(settings.debtToken, address(this)) == originalFunds + principal, UnexpectedTokenMovement());
 
         // Pay down the borrower's existing debt with the loan.
         _repayPositionDebt(settings, principal);
@@ -219,7 +219,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         require(buyAmount >= minimum, PriceBelowOracleFloor(buyAmount, minimum));
 
         // Set aside repayment from this sale alone.
-        uint256 available = settings.debtToken.balanceOf(address(this)) - originalFunds;
+        uint256 available = _balance(settings.debtToken, address(this)) - originalFunds;
         require(available >= flashLoanRepayment, UnexpectedTokenMovement());
 
         // If the sale brings in more than the loan and fee, send the difference to the borrower.
@@ -378,7 +378,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         uint256 withdrawn = _withdrawCollateral(settings, sellLimit);
 
         IERC20 debt = settings.debtToken;
-        uint256 debtBeforeSwap = debt.balanceOf(address(this));
+        uint256 debtBeforeSwap = _balance(debt, address(this));
         collateral.forceApprove(VAULT_RELAYER, sellLimit);
 
         // Settlement can use the chosen signature only during this call.
@@ -387,7 +387,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         activePhase = LoanPhase.InLoan;
 
         // The swap must add at least the buy amount to the debt token balance.
-        require(debt.balanceOf(address(this)) >= debtBeforeSwap + buyAmount, UnexpectedTokenMovement());
+        require(_balance(debt, address(this)) >= debtBeforeSwap + buyAmount, UnexpectedTokenMovement());
 
         // The unused allowance is the collateral left to refund.
         uint256 unused = collateral.allowance(address(this), VAULT_RELAYER);
@@ -421,6 +421,14 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     /// @return True at or below the trigger, including positions open to liquidation.
     function _isInTriggerRange(uint256 hf, uint64 triggerHF) internal pure returns (bool) {
         return hf <= triggerHF;
+    }
+
+    /// @notice Reads the holder's current token balance.
+    /// @param token Token to read.
+    /// @param holder Account holding the tokens.
+    /// @return Current balance in token units.
+    function _balance(IERC20 token, address holder) internal view returns (uint256) {
+        return token.balanceOf(holder);
     }
 
     /// @notice Sends unsold collateral back to the position or wallet.
