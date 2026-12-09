@@ -180,6 +180,8 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         vm.prank(BORROWER);
         protector.cancel();
 
+        (address market,,,,,,) = protector.config();
+        assertEq(market, address(0));
         assertFalse(protector.isProtectionActive());
     }
 
@@ -193,6 +195,11 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         vm.warp(settings.expiry);
 
         // The config has expired, but the registry still holds the order.
+        (address market, uint32 expiry, OZToken collateral,, OZToken debt,,) = protector.config();
+        assertEq(market, settings.market);
+        assertEq(expiry, settings.expiry);
+        assertEq(address(collateral), address(token0));
+        assertEq(address(debt), address(token1));
         assertFalse(protector.isProtectionActive());
         assertEq(protector.quoteInputs().config.market, address(0));
         assertTrue(registry.singleOrders(address(protector), key));
