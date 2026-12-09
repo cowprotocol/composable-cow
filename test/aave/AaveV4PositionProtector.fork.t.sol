@@ -121,7 +121,7 @@ contract AaveV4PositionProtectorForkTest is Test {
 
     function test_success_fillRepaysUsdcAndResuppliesUnsoldWeth() external onFork {
         IAavePositionProtector.PositionQuoteData memory quote = protector.quoteInputs();
-        assertTrue(quote.canQuote);
+        assertGt(quote.position.collateralBalance, 0);
         assertEq(address(quote.config.collateralToken), address(WETH));
         assertEq(address(quote.config.debtToken), address(USDC));
         assertEq(quote.collateralDecimals, 18);
@@ -161,6 +161,30 @@ contract AaveV4PositionProtectorForkTest is Test {
         assertEq(address(quote.config.debtToken), SPOKE.getReserve(GHO_ID).underlying);
     }
 
+    function test_success_protectsPositionThatStartsBelowLiquidationThreshold() external onFork {
+        uint64 target = 1.25 ether;
+        _registerProtection(target, DISCOUNT_BPS);
+
+        // A lower WETH price takes the health factor below 1.
+        IPriceOracle oracle = IPriceOracle(SPOKE.ORACLE());
+        uint256 price = oracle.getReservePrice(WETH_ID);
+        vm.mockCall(address(oracle), abi.encodeCall(IPriceOracle.getReservePrice, (WETH_ID)), abi.encode(price * 3 / 4));
+        assertLt(SPOKE.getUserAccountData(borrower).healthFactor, 1 ether);
+        uint256 debtBefore = SPOKE.getUserTotalDebt(USDC_ID, borrower);
+
+        vm.prank(borrower);
+        vm.expectRevert(ISpoke.HealthFactorBelowThreshold.selector);
+        SPOKE.withdraw(WETH_ID, SELL_LIMIT, borrower);
+
+        // The same withdrawal succeeds through the router because repayment comes first.
+        Fill memory fill = _previewFill(SELL_LIMIT);
+        _settle(fill);
+
+        assertEq(SETTLEMENT.filledAmount(fill.uid), fill.order.buyAmount);
+        assertApproxEqAbs(debtBefore - SPOKE.getUserTotalDebt(USDC_ID, borrower), PRINCIPAL, 1);
+        assertGe(SPOKE.getUserAccountData(borrower).healthFactor, target);
+    }
+
     function test_success_unusedDebtApprovalIsRevoked() external onFork {
         Fill memory fill = _previewFill(SELL_LIMIT);
         uint256 debt = SPOKE.getUserTotalDebt(USDC_ID, borrower);
@@ -178,6 +202,11 @@ contract AaveV4PositionProtectorForkTest is Test {
         assertApproxEqAbs(debt - SPOKE.getUserTotalDebt(USDC_ID, borrower), PRINCIPAL - 1, 1);
     }
 
+    function test_revertWhen_BorrowerOnly_otherAccountRegistersProtection() external onFork {
+        vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
+        protector.registerProtection(SPOKE, WETH_ID, USDC_ID, TRIGGER_HF, TARGET_HF, DISCOUNT_BPS, 0);
+    }
+
     function test_revertWhen_IneligibleHealthFactor_borrowerRepaysAfterQuote() external onFork {
         uint256 repayment = 10e6;
         Fill memory fill = _previewFill(SELL_LIMIT);
@@ -189,7 +218,7 @@ contract AaveV4PositionProtectorForkTest is Test {
         IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
         assertGt(inputs.position.healthFactor, TRIGGER_HF);
         assertFalse(inputs.needsProtection);
-        assertFalse(inputs.canQuote);
+        assertEq(inputs.position.collateralBalance, 0);
         vm.expectRevert(
             abi.encodeWithSelector(IAavePositionProtector.IneligibleHealthFactor.selector, inputs.position.healthFactor)
         );
@@ -308,17 +337,17 @@ contract AaveV4PositionProtectorForkTest is Test {
     function test_success_quoteRequiresCollateralDebtAndAllowance() external onFork {
         bytes memory status = abi.encodeCall(ISpoke.getUserReserveStatus, (WETH_ID, borrower));
         vm.mockCall(address(SPOKE), status, abi.encode(false, false));
-        assertFalse(protector.quoteInputs().canQuote);
+        assertEq(protector.quoteInputs().position.collateralBalance, 0);
         vm.clearMockedCalls();
 
         vm.mockCall(address(SPOKE), abi.encodeCall(ISpoke.getUserTotalDebt, (USDC_ID, borrower)), abi.encode(0));
         assertEq(protector.quoteInputs().position.debt, 0);
-        assertFalse(protector.quoteInputs().canQuote);
+        assertEq(protector.quoteInputs().position.collateralBalance, 0);
         vm.clearMockedCalls();
 
         vm.prank(borrower);
         TAKER.approveWithdraw(address(SPOKE), WETH_ID, address(protector), 0);
-        assertFalse(protector.quoteInputs().canQuote);
+        assertEq(protector.quoteInputs().position.collateralBalance, 0);
     }
 
     function test_revertWhen_UnsupportedPosition_managerLosesAccess() external onFork {
@@ -336,7 +365,7 @@ contract AaveV4PositionProtectorForkTest is Test {
     }
 
     function _assertManagerUnavailable() internal {
-        assertFalse(protector.quoteInputs().canQuote);
+        assertEq(protector.quoteInputs().position.collateralBalance, 0);
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
         _registerProtection(TARGET_HF, DISCOUNT_BPS);
         vm.clearMockedCalls();
@@ -349,11 +378,11 @@ contract AaveV4PositionProtectorForkTest is Test {
             bytes memory readReserve = abi.encodeCall(ISpoke.getReserve, (ids[i]));
             reserve.flags = ReserveFlags.wrap(ReserveFlagsMap.PAUSED_MASK);
             vm.mockCall(address(SPOKE), readReserve, abi.encode(reserve));
-            assertFalse(protector.quoteInputs().canQuote);
+            assertEq(protector.quoteInputs().position.collateralBalance, 0);
 
             reserve.flags = ReserveFlags.wrap(ReserveFlagsMap.FROZEN_MASK);
             vm.mockCall(address(SPOKE), readReserve, abi.encode(reserve));
-            assertEq(protector.quoteInputs().canQuote, ids[i] == USDC_ID); // Frozen debt can still be repaid.
+            assertEq(protector.quoteInputs().position.collateralBalance != 0, ids[i] == USDC_ID); // Frozen debt can still be repaid.
             vm.clearMockedCalls();
 
             IHub hub = IHub(address(reserve.hub));
@@ -361,11 +390,11 @@ contract AaveV4PositionProtectorForkTest is Test {
             IHub.SpokeConfig memory config = hub.getSpokeConfig(reserve.assetId, address(SPOKE));
             config.active = false;
             vm.mockCall(address(hub), readConfig, abi.encode(config));
-            assertFalse(protector.quoteInputs().canQuote);
+            assertEq(protector.quoteInputs().position.collateralBalance, 0);
             config.active = true;
             config.halted = true;
             vm.mockCall(address(hub), readConfig, abi.encode(config));
-            assertFalse(protector.quoteInputs().canQuote);
+            assertEq(protector.quoteInputs().position.collateralBalance, 0);
             vm.clearMockedCalls();
         }
     }
@@ -381,7 +410,7 @@ contract AaveV4PositionProtectorForkTest is Test {
                 abi.encodeCall(IAaveFlashLender.getConfiguration, (address(USDC))),
                 abi.encode(invalid[i])
             );
-            assertFalse(protector.quoteInputs().canQuote);
+            assertEq(protector.quoteInputs().position.collateralBalance, 0);
         }
     }
 
@@ -396,12 +425,12 @@ contract AaveV4PositionProtectorForkTest is Test {
             abi.encodeCall(ISpoke.getDynamicReserveConfig, (WETH_ID, position.dynamicConfigKey)),
             abi.encode(ISpoke.DynamicReserveConfig(0, 0, 0))
         );
-        assertFalse(protector.quoteInputs().canQuote);
+        assertEq(protector.quoteInputs().position.collateralBalance, 0);
 
         vm.clearMockedCalls();
         position.suppliedShares = 0;
         vm.mockCall(address(SPOKE), readPosition, abi.encode(position));
-        assertFalse(protector.quoteInputs().canQuote);
+        assertEq(protector.quoteInputs().position.collateralBalance, 0);
     }
 
     function test_revertWhen_InvalidOraclePrice_eitherTokenHasNoPrice() external onFork {

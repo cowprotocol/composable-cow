@@ -176,7 +176,7 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
 
     function test_success_fillRepaysUsdcAndResuppliesUnsoldWeth() external onFork {
         IAavePositionProtector.PositionQuoteData memory quote = protector.quoteInputs();
-        assertTrue(quote.canQuote);
+        assertTrue(quote.position.collateralBalance != 0);
         assertEq(address(quote.config.collateralToken), address(weth));
         assertEq(address(quote.config.debtToken), address(usdc));
         assertEq(quote.collateralDecimals, 18);
@@ -219,6 +219,48 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
 
         providers = IPoolAddressesProviderRegistry(0xbaA999AC55EAce41CcAE355c77809e68Bb345170);
         _openPosition();
+    }
+
+    function test_success_protectsPositionThatStartsBelowLiquidationThreshold() external onFork {
+        IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
+        settings.triggerHF = 1.1 ether;
+        settings.targetHF = 1.4 ether;
+        vm.prank(borrower);
+        protector.registerProtection(settings);
+
+        // Lower the WETH price until the real Pool reports a liquidatable position.
+        address oracle = pool.ADDRESSES_PROVIDER().getPriceOracle();
+        uint256 price = IPriceOracleGetter(oracle).getAssetPrice(address(weth));
+        vm.mockCall(
+            oracle, abi.encodeCall(IPriceOracleGetter.getAssetPrice, (address(weth))), abi.encode(price * 59 / 100)
+        );
+        IAavePositionProtector.PositionQuoteData memory quote = protector.quoteInputs();
+        assertLt(quote.position.healthFactor, 1 ether);
+        assertTrue(quote.needsProtection);
+        assertGt(quote.position.collateralBalance, sellLimit);
+
+        vm.prank(borrower);
+        vm.expectRevert(Errors.HealthFactorLowerThanLiquidationThreshold.selector);
+        pool.withdraw(address(weth), sellLimit, borrower);
+
+        // Repayment comes first through the router, so the same withdrawal can now succeed.
+        Fill memory fill = _previewFill(sellLimit);
+        _settle(fill);
+
+        assertEq(SETTLEMENT.filledAmount(fill.uid), fill.order.buyAmount);
+        assertApproxEqAbs(quote.position.debt - variableUsdc.balanceOf(borrower), principal, 2);
+        (,,,,, uint256 hf) = pool.getUserAccountData(borrower);
+        assertGe(hf, settings.targetHF);
+    }
+
+    function test_revertWhen_BorrowerOnly_otherCallerCannotReplaceRule() external onFork {
+        IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
+        settings.expiry = uint32(block.timestamp + 1 days);
+
+        vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
+        protector.registerProtection(settings);
+
+        assertEq(protector.quoteInputs().config.expiry, 0);
     }
 
     function test_success_unusedDebtApprovalIsRevoked() external onFork {
@@ -264,7 +306,7 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
         assertGt(inputs.position.healthFactor, TRIGGER_HF);
         assertFalse(inputs.needsProtection);
-        assertFalse(inputs.canQuote);
+        assertEq(inputs.position.collateralBalance, 0);
         vm.expectRevert(
             abi.encodeWithSelector(IAavePositionProtector.IneligibleHealthFactor.selector, inputs.position.healthFactor)
         );
@@ -396,32 +438,43 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
     function test_success_quoteRequiresCollateralDebtAndAllowance() external onFork {
         bytes memory collateralBalance = abi.encodeCall(IERC20.balanceOf, (borrower));
         vm.mockCall(address(aWeth), collateralBalance, abi.encode(0));
-        assertFalse(protector.quoteInputs().canQuote);
+        assertEq(protector.quoteInputs().position.collateralBalance, 0);
         vm.clearMockedCalls();
 
         vm.mockCall(address(variableUsdc), abi.encodeCall(IERC20.balanceOf, (borrower)), abi.encode(0));
-        assertFalse(protector.quoteInputs().canQuote);
+        assertEq(protector.quoteInputs().position.collateralBalance, 0);
         vm.clearMockedCalls();
 
         vm.prank(borrower);
         aWeth.approve(address(protector), 0);
-        assertFalse(protector.quoteInputs().canQuote);
+        assertEq(protector.quoteInputs().position.collateralBalance, 0);
     }
 
     function test_revertWhen_UnsupportedPosition_poolLosesProviderRegistration() external onFork {
+        // Pay down enough debt to bring the borrower's real health factor above the trigger first.
+        vm.startPrank(borrower);
+        usdc.approve(address(pool), principal);
+        pool.repay(address(usdc), principal, VARIABLE, borrower);
+        vm.stopPrank();
+        assertGt(protector.quoteInputs().position.healthFactor, TRIGGER_HF);
+
         IPoolAddressesProvider provider = pool.ADDRESSES_PROVIDER();
         vm.mockCall(
             address(providers),
             abi.encodeCall(IPoolAddressesProviderRegistry.getAddressesProviderIdByAddress, (address(provider))),
             abi.encode(0)
         );
-        assertFalse(protector.quoteInputs().canQuote);
+        IAavePositionProtector.PositionQuoteData memory quote = protector.quoteInputs();
+        assertEq(quote.position.collateralBalance, 0);
+        assertFalse(quote.needsProtection);
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
         _registerProtection(TARGET_HF, DISCOUNT_BPS);
         vm.clearMockedCalls();
 
         vm.mockCall(address(provider), abi.encodeCall(IPoolAddressesProvider.getPool, ()), abi.encode(address(1)));
-        assertFalse(protector.quoteInputs().canQuote);
+        quote = protector.quoteInputs();
+        assertEq(quote.position.collateralBalance, 0);
+        assertFalse(quote.needsProtection);
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
         _registerProtection(TARGET_HF, DISCOUNT_BPS);
     }
@@ -457,12 +510,12 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         ];
         for (uint256 i; i < invalid.length; ++i) {
             vm.mockCall(address(pool), abi.encodeCall(IPool.getUserConfiguration, (borrower)), abi.encode(invalid[i]));
-            assertFalse(protector.quoteInputs().canQuote);
+            assertEq(protector.quoteInputs().position.collateralBalance, 0);
         }
         vm.clearMockedCalls();
 
         vm.mockCall(address(pool), abi.encodeCall(IPool.getUserEMode, (borrower)), abi.encode(1));
-        assertFalse(protector.quoteInputs().canQuote);
+        assertEq(protector.quoteInputs().position.collateralBalance, 0);
     }
 
     function test_success_quoteRequiresUsableReserves() external onFork {
@@ -474,34 +527,59 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
                 DataTypes.ReserveConfigurationMap(reserve.configuration.data);
             ReserveConfiguration.setActive(reserve.configuration, false);
             vm.mockCall(address(pool), read, abi.encode(reserve));
-            assertFalse(protector.quoteInputs().canQuote);
+            assertEq(protector.quoteInputs().position.collateralBalance, 0);
 
             reserve.configuration = DataTypes.ReserveConfigurationMap(original.data);
             ReserveConfiguration.setPaused(reserve.configuration, true);
             vm.mockCall(address(pool), read, abi.encode(reserve));
-            assertFalse(protector.quoteInputs().canQuote);
+            assertEq(protector.quoteInputs().position.collateralBalance, 0);
 
             reserve.configuration = original;
             ReserveConfiguration.setFrozen(reserve.configuration, true);
             vm.mockCall(address(pool), read, abi.encode(reserve));
-            assertEq(protector.quoteInputs().canQuote, assets[i] == address(usdc));
+            assertEq(protector.quoteInputs().position.collateralBalance != 0, assets[i] == address(usdc));
             vm.clearMockedCalls();
         }
     }
 
     function test_success_quoteRequiresFlashLoan() external onFork {
-        uint256 active = 1 << 56;
-        uint256 paused = 1 << 60;
-        uint256 flashEnabled = 1 << 63;
-        uint256[3] memory invalid = [active, flashEnabled, active | flashEnabled | paused];
-        for (uint256 i; i < invalid.length; ++i) {
-            vm.mockCall(
-                address(pool),
-                abi.encodeCall(IAaveFlashLender.getConfiguration, (address(usdc))),
-                abi.encode(invalid[i])
-            );
-            assertFalse(protector.quoteInputs().canQuote);
-        }
+        address asset = address(usdc);
+        DataTypes.ReserveConfigurationMap memory original = pool.getConfiguration(asset);
+        assertGt(protector.quoteInputs().position.collateralBalance, 0);
+
+        // The position Pool is also the lender, so quote eligibility reads the flags from its debt reserve.
+        DataTypes.ReserveConfigurationMap memory reserve = original;
+        ReserveConfiguration.setFlashLoanEnabled(reserve, false);
+        vm.prank(pool.ADDRESSES_PROVIDER().getPoolConfigurator());
+        pool.setConfiguration(asset, reserve);
+        assertEq(protector.quoteInputs().position.collateralBalance, 0);
+    }
+
+    function test_success_quoteChecksSeparateFlashLender() external onFork {
+        // Use the same real position and give the Protector a different flash lender.
+        address lender = makeAddr("separate lender");
+        vm.etch(lender, hex"00");
+        protector = new AaveV3PositionProtector(
+            orderParams.handler,
+            REGISTRY,
+            CoWSettlement(address(SETTLEMENT)),
+            IAaveFlashLender(lender),
+            ROUTER,
+            borrower,
+            providers
+        );
+        _registerProtection(TARGET_HF, DISCOUNT_BPS);
+        vm.prank(borrower);
+        aWeth.approve(address(protector), sellLimit + 10);
+
+        uint256 flags = pool.getConfiguration(address(usdc)).data;
+        bytes memory read = abi.encodeCall(IAaveFlashLender.getConfiguration, (address(usdc)));
+        vm.mockCall(lender, read, abi.encode(flags & ~ReserveConfiguration.FLASHLOAN_ENABLED_MASK));
+        assertEq(protector.quoteInputs().position.collateralBalance, 0);
+
+        vm.mockCall(lender, read, abi.encode(flags));
+        vm.mockCall(lender, abi.encodeCall(IAaveFlashLender.FLASHLOAN_PREMIUM_TOTAL, ()), abi.encode(uint128(5)));
+        assertEq(protector.quoteInputs().flashLender, lender);
     }
 
     function test_revertWhen_InvalidOraclePrice_eitherTokenHasNoPrice() external onFork {

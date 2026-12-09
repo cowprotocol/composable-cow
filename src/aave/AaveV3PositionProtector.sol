@@ -10,7 +10,6 @@ import {IPoolAddressesProviderRegistry} from "aave-v3-origin/contracts/interface
 import {IPriceOracleGetter} from "aave-v3-origin/contracts/interfaces/IPriceOracleGetter.sol";
 import {IScaledBalanceToken} from "aave-v3-origin/contracts/interfaces/IScaledBalanceToken.sol";
 import {ReserveConfiguration} from "aave-v3-origin/contracts/protocol/libraries/configuration/ReserveConfiguration.sol";
-import {UserConfiguration} from "aave-v3-origin/contracts/protocol/libraries/configuration/UserConfiguration.sol";
 import {Errors} from "aave-v3-origin/contracts/protocol/libraries/helpers/Errors.sol";
 import {TokenMath} from "aave-v3-origin/contracts/protocol/libraries/helpers/TokenMath.sol";
 import {WadRayMath} from "aave-v3-origin/contracts/protocol/libraries/math/WadRayMath.sol";
@@ -25,10 +24,10 @@ import {BaseAavePositionProtector} from "./BaseAavePositionProtector.sol";
 
 /// @notice Protects a borrower's position in a registered Aave V3 Origin Pool.
 /// @dev Supports one enabled collateral reserve, one variable-debt reserve and e-mode off.
+/// @author CoW Foundation
 contract AaveV3PositionProtector is BaseAavePositionProtector {
     using SafeERC20 for IERC20;
     using ReserveConfiguration for DataTypes.ReserveConfigurationMap;
-    using UserConfiguration for DataTypes.UserConfigurationMap;
 
     // Flash loans require an active reserve with flash loans enabled and withdrawals unpaused.
     uint256 internal constant FLASH_LOAN_ALLOWED =
@@ -60,7 +59,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
 
     /// @notice Saves the borrower's rule, including before they supply collateral or approve aTokens.
     /// @param settings Pool, underlying tokens and sale limits selected by the borrower.
-    function registerProtection(PositionProtectionConfig calldata settings) external {
+    function registerProtection(PositionProtectionConfig calldata settings) external onlyBorrower whenIdle {
         // Only accept the Pool currently registered for this market.
         IPool pool = IPool(settings.market);
         require(_canonicalPool(pool), UnsupportedPosition());
@@ -74,7 +73,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     }
 
     /// @inheritdoc BaseAavePositionProtector
-    function _repayPositionDebt(PositionProtectionConfig storage config, uint256 repayment) internal override {
+    function _repayPositionDebt(PositionProtectionConfig memory config, uint256 repayment) internal override {
         IERC20 debt = config.debtToken;
         IPool pool = IPool(config.market);
 
@@ -85,7 +84,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     }
 
     /// @inheritdoc BaseAavePositionProtector
-    function _withdrawCollateral(PositionProtectionConfig storage config, uint256 amount)
+    function _withdrawCollateral(PositionProtectionConfig memory config, uint256 amount)
         internal
         override
         returns (uint256 spent)
@@ -94,12 +93,11 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         address collateralAsset = address(config.collateralToken);
         IERC20 aToken = IERC20(pool.getReserveAToken(collateralAsset));
 
-        // The borrower must approve the full withdrawal in aTokens.
+        // Snapshot the approval to compare it with the rounded aToken debit after the transfer.
         uint256 allowance = aToken.allowance(BORROWER, address(this));
-        require(amount <= allowance, InsufficientCollateralAllowance());
 
         // Keep the borrower's asset balance and the Protector's scaled shares for the checks after redemption.
-        uint256 beforeAssets = aToken.balanceOf(BORROWER);
+        uint256 beforeAssets = _balance(aToken, BORROWER);
         IScaledBalanceToken shares = IScaledBalanceToken(address(aToken));
         uint256 sharesBefore = shares.scaledBalanceOf(address(this));
 
@@ -108,7 +106,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         uint256 received = pool.withdraw(collateralAsset, amount, address(this));
 
         // Share rounding can debit more than the requested amount. Check the actual cost against the approval.
-        spent = beforeAssets - aToken.balanceOf(BORROWER);
+        spent = beforeAssets - _balance(aToken, BORROWER);
         require(spent <= allowance, InsufficientCollateralAllowance());
 
         // The Pool must pay the full amount and burn exactly the scaled shares the Protector received.
@@ -116,7 +114,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     }
 
     /// @inheritdoc BaseAavePositionProtector
-    function _refundUnusedCollateral(PositionProtectionConfig storage config, uint256 amount)
+    function _refundUnusedCollateral(PositionProtectionConfig memory config, uint256 amount)
         internal
         override
         returns (uint256 refunded)
@@ -124,7 +122,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         IPool pool = IPool(config.market);
         IERC20 collateral = config.collateralToken;
         IERC20 aToken = IERC20(pool.getReserveAToken(address(collateral)));
-        uint256 suppliedBefore = aToken.balanceOf(BORROWER);
+        uint256 suppliedBefore = _balance(aToken, BORROWER);
 
         // A refund that buys zero scaled shares goes straight to the borrower's wallet.
         uint256 income = pool.getReserveNormalizedIncome(address(collateral));
@@ -135,7 +133,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
             try pool.supply(address(collateral), amount, BORROWER, 0) {
                 // Clear the approval and credit the value of the aTokens actually minted.
                 collateral.forceApprove(address(pool), 0);
-                return Math.min(aToken.balanceOf(BORROWER) - suppliedBefore, amount);
+                return Math.min(_balance(aToken, BORROWER) - suppliedBefore, amount);
             } catch (bytes memory reason) {
                 // Only a full supply cap permits a wallet refund after a failed deposit.
                 if (bytes4(reason) != Errors.SupplyCapExceeded.selector) {
@@ -149,19 +147,23 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         }
 
         // The Pool could not take the refund. Send it to the borrower's wallet instead.
-        uint256 beforeRefund = collateral.balanceOf(BORROWER);
+        uint256 beforeRefund = _balance(collateral, BORROWER);
         collateral.safeTransfer(BORROWER, amount);
 
         // A wallet refund must deliver the full amount and leave the supplied balance untouched.
-        refunded = collateral.balanceOf(BORROWER) - beforeRefund;
-        require(refunded == amount && aToken.balanceOf(BORROWER) == suppliedBefore, UnexpectedTokenMovement());
+        refunded = _balance(collateral, BORROWER) - beforeRefund;
+        require(refunded == amount && _balance(aToken, BORROWER) == suppliedBefore, UnexpectedTokenMovement());
     }
 
     /// @inheritdoc BaseAavePositionProtector
-    function _position(PositionProtectionConfig storage config) internal view override returns (Position memory p) {
+    function _position(PositionProtectionConfig memory config) internal view override returns (Position memory p) {
         // A rule can outlive its Pool's registry entry. A replaced or deregistered Pool cannot fund a fill.
         IPool pool = IPool(config.market);
-        if (!_canonicalPool(pool)) return p;
+        if (!_canonicalPool(pool)) {
+            // An unavailable Pool has no reportable health factor. Zero can mean a real position in distress.
+            p.healthFactor = type(uint256).max;
+            return p;
+        }
 
         // Report account health even when the selected reserves cannot fund an order.
         p.healthFactor = _healthFactor(config.market);
@@ -177,7 +179,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         }
 
         // Without outstanding debt there is nothing for this rule to repay.
-        uint256 debt = IERC20(debtReserve.variableDebtTokenAddress).balanceOf(BORROWER);
+        uint256 debt = _balance(IERC20(debtReserve.variableDebtTokenAddress), BORROWER);
         if (debt == 0) return p;
 
         // Collateral must have aTokens and allow both withdrawal and resupply.
@@ -190,14 +192,15 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
 
         // Quote only when the selected assets are the borrower's sole enabled collateral and debt.
         // Other reserves also affect account health, and e-mode can change the liquidation threshold used for sizing.
-        DataTypes.UserConfigurationMap memory user = pool.getUserConfiguration(BORROWER);
-        if (
-            !user.isUsingAsCollateralOne() || !user.isUsingAsCollateral(collateral.id) || !user.isBorrowingOne()
-                || !user.isBorrowing(debtReserve.id) || pool.getUserEMode(BORROWER) != 0
-        ) return p;
+        // Aave uses two bits per reserve, with borrowing first and collateral second.
+        uint256 selectedPair =
+            (uint256(1) << (2 * uint256(debtReserve.id))) | (uint256(2) << (2 * uint256(collateral.id)));
+        if (pool.getUserConfiguration(BORROWER).data != selectedPair || pool.getUserEMode(BORROWER) != 0) return p;
 
         // The flash loan may come from a different Pool than the borrower's position.
-        uint256 flags = FLASH_LENDER.getConfiguration(debtAsset);
+        uint256 flags = address(pool) == address(FLASH_LENDER)
+            ? debtReserve.configuration.data
+            : FLASH_LENDER.getConfiguration(debtAsset);
         if ((flags & FLASH_LOAN_FLAGS) != FLASH_LOAN_ALLOWED) return p;
 
         IERC20 aToken = IERC20(collateral.aTokenAddress);
@@ -209,7 +212,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         if (p.allowance == 0 || !_isInTriggerRange(p.healthFactor, config.triggerHF)) return p;
 
         // Size the sale from the aToken balance and leave room for one share of rounding.
-        p.collateralBalance = aToken.balanceOf(BORROWER);
+        p.collateralBalance = _balance(aToken, BORROWER);
         p.collateralDebitBuffer = Math.ceilDiv(pool.getReserveNormalizedIncome(collateralAsset), WadRayMath.RAY);
     }
 
@@ -219,12 +222,12 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     }
 
     /// @inheritdoc BaseAavePositionProtector
-    function _debtBalance(PositionProtectionConfig storage config) internal view override returns (uint256) {
-        return IERC20(IPool(config.market).getReserveVariableDebtToken(address(config.debtToken))).balanceOf(BORROWER);
+    function _debtBalance(PositionProtectionConfig memory config) internal view override returns (uint256) {
+        return _balance(IERC20(IPool(config.market).getReserveVariableDebtToken(address(config.debtToken))), BORROWER);
     }
 
     /// @inheritdoc BaseAavePositionProtector
-    function _marketPrices(PositionProtectionConfig storage config)
+    function _marketPrices(PositionProtectionConfig memory config)
         internal
         view
         override

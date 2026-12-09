@@ -9,6 +9,7 @@ import {BaseConditionalOrder} from "../BaseConditionalOrder.sol";
 import {IConditionalOrder, IConditionalOrderGenerator} from "../interfaces/IConditionalOrder.sol";
 
 /// @notice Builds a full-fill buy order for the debt token needed to repay a flash loan.
+/// @author CoW Foundation
 contract AavePositionProtection is BaseConditionalOrder {
     /// @notice The amounts, order metadata, and expiry supplied with a repayment quote.
     struct Quote {

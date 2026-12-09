@@ -4,6 +4,7 @@ pragma solidity ^0.8.30;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 /// @notice Sells collateral to repay one borrower's Aave debt.
+/// @author CoW Foundation
 interface IAavePositionProtector {
     /// @notice CoW checks the loan's trade only during Settling.
     enum LoanPhase {
@@ -25,7 +26,7 @@ interface IAavePositionProtector {
         uint256 allowance;
         /// @notice Account health factor, with 1 written as 1e18.
         uint256 healthFactor;
-        /// @notice Collateral the position can sell, in base units.
+        /// @notice Collateral the position can sell now, in base units. Zero means no quote is available.
         uint256 collateralBalance;
         /// @notice Extra collateral for rounding, in base units.
         uint256 collateralDebitBuffer;
@@ -53,8 +54,6 @@ interface IAavePositionProtector {
     struct PositionQuoteData {
         /// @notice Health factor at or below the trigger, even if a sale is unavailable.
         bool needsProtection;
-        /// @notice True if the market, position and approval allow a quote now.
-        bool canQuote;
         /// @notice Current rule, or an empty config for a missing or expired rule.
         PositionProtectionConfig config;
         /// @notice Aave balances, health factor and amount approved for withdrawal.
@@ -88,7 +87,7 @@ interface IAavePositionProtector {
     error InvalidOrderExpiry();
     /// @notice Unsupported token pair or too little collateral for the sale.
     error UnsupportedPosition();
-    /// @notice Health factor at or below 1e18, or above the trigger.
+    /// @notice The health factor is above the borrower's trigger.
     error IneligibleHealthFactor(uint256 healthFactor);
     /// @notice The borrower approved too little collateral for the sale or withdrawal.
     error InsufficientCollateralAllowance();
