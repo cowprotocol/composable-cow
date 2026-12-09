@@ -236,6 +236,11 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     }
 
     /// @inheritdoc IAavePositionProtector
+    function isProtectionActive() external view override returns (bool) {
+        return _isProtectionActive(config.market, config.expiry);
+    }
+
+    /// @inheritdoc IAavePositionProtector
     function isOrderEligible() external view override returns (bool) {
         // The position already passed. Settlement must still check the selected signature.
         if (activePhase == LoanPhase.Settling) return true;

@@ -14,6 +14,14 @@ import {AaveV3PositionProtector} from "./AaveV3PositionProtector.sol";
 /// @notice Deploys one Protector per borrower for each set of contract addresses.
 /// @author CoW Foundation
 contract AaveV3PositionProtectorFactory {
+    /// @notice Emitted when the factory deploys a new Protector.
+    /// @param borrower Borrower who owns the Protector.
+    /// @param protector Address of the new Protector.
+    event ProtectorDeployed(address indexed borrower, address indexed protector);
+
+    /// @notice Protectors deployed by each borrower, in deployment order.
+    mapping(address borrower => address[]) internal protectors;
+
     struct Dependencies {
         IConditionalOrder handler;
         ComposableCoW registry;
@@ -29,8 +37,19 @@ contract AaveV3PositionProtectorFactory {
     function deploy(Dependencies calldata deps) external returns (AaveV3PositionProtector) {
         bytes memory initCode = _initCode(msg.sender, deps);
         address protector = Create2.computeAddress(0, keccak256(initCode));
-        if (protector.code.length == 0) protector = Create2.deploy(0, 0, initCode);
+        if (protector.code.length == 0) {
+            protector = Create2.deploy(0, 0, initCode);
+            protectors[msg.sender].push(protector);
+            emit ProtectorDeployed(msg.sender, protector);
+        }
         return AaveV3PositionProtector(protector);
+    }
+
+    /// @notice Lists the Protectors this factory deployed for a borrower.
+    /// @param borrower Borrower to look up.
+    /// @return Protector addresses in deployment order.
+    function getProtectors(address borrower) external view returns (address[] memory) {
+        return protectors[borrower];
     }
 
     /// @notice Gives the same address before and after deployment.

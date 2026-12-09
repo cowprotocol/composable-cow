@@ -58,9 +58,9 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         require(_isRegisteredPool(pool), UnsupportedPosition());
 
         // Both assets must be listed. We use the aToken to withdraw collateral and the variable debt token to read debt.
-        address aToken = pool.getReserveAToken(address(settings.collateralToken));
-        address variableDebtToken = pool.getReserveVariableDebtToken(address(settings.debtToken));
-        require(aToken != address(0) && variableDebtToken != address(0), UnsupportedPosition());
+        IERC20 aToken = _aToken(pool, settings.collateralToken);
+        IERC20 variableDebtToken = _variableDebtToken(pool, settings.debtToken);
+        require(address(aToken) != address(0) && address(variableDebtToken) != address(0), UnsupportedPosition());
 
         _registerProtection(settings);
     }
@@ -84,7 +84,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     {
         IPool pool = IPool(config.market);
         address collateralAsset = address(config.collateralToken);
-        IERC20 aToken = IERC20(pool.getReserveAToken(collateralAsset));
+        IERC20 aToken = _aToken(pool, config.collateralToken);
 
         // A transfer uses up allowance, so read the borrower's limit before moving any aTokens.
         uint256 allowance = aToken.allowance(BORROWER, address(this));
@@ -114,7 +114,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     {
         IPool pool = IPool(config.market);
         IERC20 collateral = config.collateralToken;
-        IERC20 aToken = IERC20(pool.getReserveAToken(address(collateral)));
+        IERC20 aToken = _aToken(pool, collateral);
         uint256 suppliedBefore = _balance(aToken, BORROWER);
 
         // Put unsold collateral back into Aave if the deposit would mint at least one aToken share.
@@ -210,7 +210,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
 
     /// @inheritdoc BaseAavePositionProtector
     function _debtBalance(PositionProtectionConfig memory config) internal view override returns (uint256) {
-        return _balance(IERC20(IPool(config.market).getReserveVariableDebtToken(address(config.debtToken))), BORROWER);
+        return _balance(_variableDebtToken(IPool(config.market), config.debtToken), BORROWER);
     }
 
     /// @inheritdoc BaseAavePositionProtector
@@ -222,19 +222,29 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     {
         IPool pool = IPool(config.market);
         IPriceOracleGetter oracle = IPriceOracleGetter(pool.ADDRESSES_PROVIDER().getPriceOracle());
-        address collateralAsset = address(config.collateralToken);
-        address debtAsset = address(config.debtToken);
+        (collateralPrice, collateralDecimals) = _priceAndDecimals(pool, oracle, config.collateralToken);
+        (debtPrice, debtDecimals) = _priceAndDecimals(pool, oracle, config.debtToken);
+    }
 
-        // The oracle prices one whole token of each asset in the Pool's common pricing unit.
-        collateralPrice = oracle.getAssetPrice(collateralAsset);
-        debtPrice = oracle.getAssetPrice(debtAsset);
+    /// @dev Reads the oracle price for one whole token and the decimals used by the Pool.
+    function _priceAndDecimals(IPool pool, IPriceOracleGetter oracle, IERC20 token)
+        internal
+        view
+        returns (uint256 price, uint8 decimals)
+    {
+        price = oracle.getAssetPrice(address(token));
+        require(price != 0, InvalidOraclePrice());
+        decimals = uint8(pool.getConfiguration(address(token)).getDecimals());
+    }
 
-        // A zero price for either asset makes the minimum sale price unusable.
-        if (collateralPrice == 0 || debtPrice == 0) revert InvalidOraclePrice();
+    /// @dev The aToken tracks the borrower's supplied balance.
+    function _aToken(IPool pool, IERC20 asset) internal view returns (IERC20) {
+        return IERC20(pool.getReserveAToken(address(asset)));
+    }
 
-        // The order uses token base units, so it also needs the decimal places for each asset.
-        collateralDecimals = uint8(pool.getConfiguration(collateralAsset).getDecimals());
-        debtDecimals = uint8(pool.getConfiguration(debtAsset).getDecimals());
+    /// @dev The variable debt token tracks what the borrower owes.
+    function _variableDebtToken(IPool pool, IERC20 asset) internal view returns (IERC20) {
+        return IERC20(pool.getReserveVariableDebtToken(address(asset)));
     }
 
     /// @dev Checks that the Pool's provider is in the registry and currently names this Pool.

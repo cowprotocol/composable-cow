@@ -244,11 +244,12 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         return spoke.getUserSuppliedAssets(collateralReserveId, BORROWER);
     }
 
-    /// @notice Checks whether the pair allows repayment, withdrawal and a deposit of unsold collateral.
-    /// @param spoke Where the borrower holds the pair.
-    /// @param collateral Reserve the borrower sells from.
-    /// @return eligible True if both reserves and the borrower's collateral pass these checks.
-    /// @return collateralFactorBps Factor Aave uses after withdrawal, in basis points.
+    /// @notice Checks the two tokens chosen for the sale because the health factor covers the whole account.
+    /// @param spoke Aave market where the borrower holds the position.
+    /// @param collateral Reserve for the token the borrower chose to sell.
+    /// @return eligible True if the borrower has usable collateral and the reserves allow us to
+    /// repay the debt, withdraw collateral and put the leftover collateral back.
+    /// @return collateralFactorBps Collateral factor Aave uses after withdrawal, in basis points.
     function _selectedReserves(ISpoke spoke, ISpoke.Reserve memory collateral)
         internal
         view
