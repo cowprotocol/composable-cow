@@ -48,8 +48,8 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     /// @notice The price check and the event after repayment both need the amount spent after refunds.
     uint256 internal transient collateralSpent;
 
-    /// @notice A zero market address means the borrower has no rule.
-    PositionProtectionConfig internal config;
+    /// @inheritdoc IAavePositionProtector
+    PositionProtectionConfig public override config;
 
     /// @notice Only the borrower can change protection.
     modifier onlyBorrower() {

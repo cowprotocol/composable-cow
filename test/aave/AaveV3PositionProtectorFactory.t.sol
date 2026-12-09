@@ -25,7 +25,7 @@ contract AaveV3PositionProtectorFactoryTest is CoWProtocol {
             registry: new ComposableCoW(address(settlement)),
             settlement: CoWSettlement(address(settlement)),
             flashLender: IAaveFlashLender(makeAddr("lender")),
-            router: IFlashLoanRouter(deployCode("./test/vendored/FlashLoanRouter.json", abi.encode(settlement))),
+            router: IFlashLoanRouter(makeAddr("router")),
             providerRegistry: IPoolAddressesProviderRegistry(makeAddr("provider registry"))
         });
 
@@ -62,7 +62,7 @@ contract AaveV3PositionProtectorFactoryTest is CoWProtocol {
 
     function test_success_newDependenciesDeployAnotherProtectorForSameBorrower() external {
         AaveV3PositionProtectorFactory.Dependencies memory updated = deps;
-        updated.router = IFlashLoanRouter(deployCode("./test/vendored/FlashLoanRouter.json", abi.encode(settlement)));
+        updated.router = IFlashLoanRouter(makeAddr("other router"));
         address predicted = factory.predict(borrower, updated);
         assertTrue(predicted != address(protector));
         vm.startPrank(borrower);
