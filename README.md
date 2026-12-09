@@ -148,6 +148,10 @@ A watchtower must simulate funding first, then query balance-based handlers. `Tr
 
 For a TWAP with `t0 == 0`, calling `createWithContext` again can change the start time and create new fundable digests.
 
+## Aave protection during a flash loan
+
+The protector borrows from Aave to pay down the borrower’s existing debt. It sells enough collateral through CoW to repay the flash loan and its fee. If the borrower’s debt doesn’t fall or their health factor misses the target, the whole transaction reverts.
+
 ## Developers
 
 ### Requirements
