@@ -13,17 +13,15 @@ import {
 } from "cowprotocol/contracts/GPv2Settlement.sol";
 
 import {ComposableCoW} from "../../src/ComposableCoW.sol";
-import {ERC1271Forwarder} from "../../src/ERC1271Forwarder.sol";
 import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
 import {IConditionalOrder} from "../../src/interfaces/IConditionalOrder.sol";
 import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol";
 import {ConditionalOrdersUtilsLib} from "../../src/types/ConditionalOrdersUtilsLib.sol";
 import {CoWSettlement} from "../../src/vendored/CoWSettlement.sol";
 import {IAaveFlashLender} from "../../src/vendored/IAaveFlashLender.sol";
-import {IFlashLoanRouter} from "../../src/vendored/IFlashLoanRouter.sol";
+import {IFlashLoanRouter, Loan} from "../../src/vendored/IFlashLoanRouter.sol";
 import {CoWProtocol} from "../helpers/CoWProtocol.t.sol";
 import {MockBaseAavePositionProtector} from "../helpers/MockBaseAavePositionProtector.sol";
-import {MockFlashLoanRouter} from "../helpers/MockFlashLoanRouter.sol";
 import {GPv2TradeEncoder} from "../vendored/GPv2TradeEncoder.sol";
 
 contract BaseAavePositionProtectorTest is CoWProtocol {
@@ -68,7 +66,8 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
         registry = new ComposableCoW(address(settlement));
 
-        router = IFlashLoanRouter(address(new MockFlashLoanRouter(address(settlement))));
+        // Use the upstream router with the local Settlement.
+        router = IFlashLoanRouter(deployCode("./test/vendored/FlashLoanRouter.json", abi.encode(settlement)));
         GPv2AllowListAuthentication allowList = GPv2AllowListAuthentication(address(settlement.authenticator()));
         vm.prank(admin.addr);
         allowList.addSolver(address(router));
@@ -419,7 +418,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         GPv2Trade.Data[] memory trades = _singleTrade();
         trades[0].appData = OTHER_APP_DATA;
 
-        vm.expectRevert(ERC1271Forwarder.InvalidHash.selector);
+        vm.expectRevert(bytes("Settlement reverted"));
         _fill(trades);
 
         assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL);
@@ -430,7 +429,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         trades[0] = _trade(DEFAULT_APP_DATA);
         trades[1] = trades[0];
 
-        vm.expectRevert(bytes("GPv2: order filled"));
+        vm.expectRevert(bytes("Settlement reverted"));
         _fill(trades);
 
         assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL);
@@ -441,7 +440,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         trades[0] = _trade(DEFAULT_APP_DATA);
         trades[1] = _trade(OTHER_APP_DATA);
 
-        vm.expectRevert(IAavePositionProtector.InvalidLoan.selector);
+        vm.expectRevert(bytes("Settlement reverted"));
         _fill(trades);
 
         assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL);
@@ -554,7 +553,10 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         uint256[] memory prices = new uint256[](2);
         (prices[0], prices[DEBT_TOKEN_INDEX]) = (COLLATERAL_CLEARING_PRICE, DEBT_CLEARING_PRICE);
         bytes memory batch = abi.encodeCall(GPv2Settlement.settle, (tokens, prices, trades, interactions));
-        vm.prank(address(router));
-        protector.flashLoanAndCallBack(address(this), address(token1), PRINCIPAL, abi.encodePacked(uint256(0), batch));
+        Loan.Data[] memory loans = new Loan.Data[](1);
+        loans[0] = Loan.Data(PRINCIPAL, address(protector), address(this), address(token1));
+
+        vm.prank(solver.addr);
+        router.flashLoanAndSettle(loans, batch);
     }
 }
