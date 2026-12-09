@@ -4,6 +4,7 @@ pragma solidity ^0.8.30;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 /// @notice Sells collateral to repay one borrower's Aave debt.
+/// @author CoW Foundation
 interface IAavePositionProtector {
     /// @notice CoW checks the loan's trade only during Settling.
     enum LoanPhase {
