@@ -11,6 +11,7 @@ import {IFlashLoanRouter} from "../../src/vendored/IFlashLoanRouter.sol";
 /// @notice Simulates an Aave position while using the real CoW settlement flow.
 contract MockBaseAavePositionProtector is BaseAavePositionProtector {
     uint256 internal debt;
+    uint256 internal repaymentFee;
     uint256 internal healthFactor;
     uint256 internal healthFactorAfterRepayment;
     uint256 internal collateralPrice;
@@ -33,6 +34,10 @@ contract MockBaseAavePositionProtector is BaseAavePositionProtector {
 
     function setDebt(uint256 amount) external {
         debt = amount;
+    }
+
+    function setRepaymentFee(uint256 amount) external {
+        repaymentFee = amount;
     }
 
     function setHealthFactors(uint256 current, uint256 afterRepayment) external {
@@ -82,7 +87,7 @@ contract MockBaseAavePositionProtector is BaseAavePositionProtector {
     function _repayPositionDebt(PositionProtectionConfig memory settings, uint256 amount) internal override {
         debt -= amount;
         healthFactor = healthFactorAfterRepayment;
-        require(settings.debtToken.transfer(address(FLASH_LENDER), amount));
+        require(settings.debtToken.transfer(address(FLASH_LENDER), amount + repaymentFee));
     }
 
     function _withdrawCollateral(PositionProtectionConfig memory settings, uint256 amount)

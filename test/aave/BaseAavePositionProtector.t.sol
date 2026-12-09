@@ -58,6 +58,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     ComposableCoW internal registry;
     IFlashLoanRouter internal router;
     MockBaseAavePositionProtector internal protector;
+    GPv2Trade.Data[] internal quotedTrades;
     bool internal repeatLenderCallback;
 
     function setUp() public override {
@@ -71,9 +72,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         vm.prank(admin.addr);
         allowList.addSolver(address(router));
 
-        protector = new MockBaseAavePositionProtector(
-            HANDLER, registry, CoWSettlement(address(settlement)), IAaveFlashLender(address(this)), router, BORROWER
-        );
+        protector = _deploy(BORROWER);
 
         protector.setDebt(INITIAL_DEBT);
         protector.setHealthFactors(TRIGGER_HF, HEALTH_FACTOR_AFTER_REPAYMENT);
@@ -98,11 +97,22 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
             })
         );
         vm.stopPrank();
+        quotedTrades.push(_trade(DEFAULT_APP_DATA));
+    }
+
+    function test_revertWhen_InvalidDeployment_borrowerOrRelayerIsZero() external {
+        vm.expectRevert(IAavePositionProtector.InvalidDeployment.selector);
+        _deploy(address(0));
+
+        vm.mockCall(address(settlement), abi.encodeCall(CoWSettlement.vaultRelayer, ()), abi.encode(address(0)));
+        vm.expectRevert(IAavePositionProtector.InvalidDeployment.selector);
+        _deploy(BORROWER);
     }
 
     function test_success_quoteIncludesCollateralAndLoanTerms() external {
         IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
 
+        assertEq(protector.borrower(), BORROWER);
         assertTrue(inputs.needsProtection);
         assertEq(inputs.position.collateralBalance, INITIAL_COLLATERAL);
         assertEq(inputs.flashLender, address(this));
@@ -120,7 +130,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         assertEq(inputs.flashLender, address(0));
     }
 
-    function test_success_quoteReportsNoNeedAboveTrigger() external {
+    function test_success_recoveredPositionNeedsNoNewQuoteAndRejectsOldFill() external {
         protector.setHealthFactors(HF_ABOVE_TRIGGER, HEALTH_FACTOR_AFTER_REPAYMENT);
 
         IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
@@ -128,6 +138,11 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         assertEq(inputs.config.market, address(this));
         assertFalse(inputs.needsProtection);
         assertEq(inputs.position.collateralBalance, 0);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(IAavePositionProtector.IneligibleHealthFactor.selector, HF_ABOVE_TRIGGER)
+        );
+        _fill(quotedTrades);
     }
 
     function test_revertWhen_InvalidRule_marketIsZero() external {
@@ -141,10 +156,22 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         assertEq(protector.quoteInputs().config.market, address(this));
     }
 
-    function test_revertWhen_BorrowerOnly_otherAccountRegistersProtection() external {
+    function test_revertWhen_BorrowerOnly_otherAccountChangesProtection() external {
         IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
 
         vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
+        protector.registerProtection(settings);
+
+        vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
+        protector.cancel();
+    }
+
+    function test_revertWhen_UnsupportedPosition_tokensAreIdentical() external {
+        IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
+        settings.debtToken = settings.collateralToken;
+
+        vm.prank(BORROWER);
+        vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
         protector.registerProtection(settings);
     }
 
@@ -166,6 +193,61 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         vm.stopPrank();
 
         assertFalse(registry.singleOrders(address(protector), key));
+    }
+
+    function test_revertWhen_InvalidRule_borrowerCancelsAfterQuote() external {
+        vm.prank(BORROWER);
+        protector.cancel();
+        _expectFillRevert(IAavePositionProtector.InvalidRule.selector);
+    }
+
+    function test_revertWhen_InvalidLoan_callerIsNotRouter() external {
+        vm.expectRevert(IAavePositionProtector.InvalidLoan.selector);
+        protector.flashLoanAndCallBack(address(this), address(token1), PRINCIPAL, "");
+    }
+
+    function test_revertWhen_InvalidLoan_positionDebtFallsBelowPrincipal() external {
+        protector.setDebt(PRINCIPAL - 1);
+        _expectFillRevert(IAavePositionProtector.InvalidLoan.selector);
+    }
+
+    function test_revertWhen_InsufficientCollateralAllowance_borrowerLowersApproval() external {
+        vm.prank(BORROWER);
+        token0.approve(address(protector), SELL_LIMIT - 1);
+        _expectFillRevert(IAavePositionProtector.InsufficientCollateralAllowance.selector);
+    }
+
+    function test_revertWhen_UnsupportedPosition_collateralFallsBelowSellLimit() external {
+        deal(address(token0), BORROWER, SELL_LIMIT - 1);
+        _expectFillRevert(IAavePositionProtector.UnsupportedPosition.selector);
+    }
+
+    function test_revertWhen_InvalidLoan_callbackIsNotSettle() external {
+        bytes memory callback = abi.encodePacked(uint256(0), CoWSettlement.vaultRelayer.selector);
+
+        vm.prank(address(router));
+        vm.expectRevert(IAavePositionProtector.InvalidLoan.selector);
+        protector.flashLoanAndCallBack(address(this), address(token1), PRINCIPAL, callback);
+    }
+
+    function test_revertWhen_InvalidLoan_batchHasNoMatchingTrade() external {
+        quotedTrades[0].signature = abi.encodePacked(BORROWER, quotedTrades[0].signature);
+        _expectFillRevert(IAavePositionProtector.InvalidLoan.selector);
+    }
+
+    function test_revertWhen_InvalidRule_buyTokenIsNotDebtToken() external {
+        quotedTrades[0].buyTokenIndex = quotedTrades[0].sellTokenIndex;
+        _expectFillRevert(IAavePositionProtector.InvalidRule.selector);
+    }
+
+    function test_revertWhen_InvalidOrderExpiry_orderHasExpired() external {
+        vm.warp(quotedTrades[0].validTo);
+        _expectFillRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
+    }
+
+    function test_revertWhen_InvalidLoan_buyAmountDoesNotCoverFee() external {
+        quotedTrades[0].buyAmount = FLASH_LOAN_REPAYMENT - 1;
+        _expectFillRevert(IAavePositionProtector.InvalidLoan.selector);
     }
 
     function test_revertWhen_InvalidLoan_lenderSkipsCallback() external {
@@ -216,6 +298,51 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         _assertRescueAt(BELOW_LIQUIDATION_THRESHOLD);
     }
 
+    function test_revertWhen_UnexpectedTokenMovement_principalDoesNotArrive() external {
+        _expectMissingTransfer(abi.encodeCall(IERC20.transfer, (address(protector), PRINCIPAL)));
+    }
+
+    function test_revertWhen_UnexpectedTokenMovement_saleProceedsDoNotArrive() external {
+        _expectMissingTransfer(abi.encodeCall(IERC20.transfer, (address(protector), BUY_AMOUNT)));
+    }
+
+    function test_revertWhen_UnexpectedTokenMovement_repaymentWouldUseExistingFunds() external {
+        uint256 fee = BUY_AMOUNT - FLASH_LOAN_REPAYMENT + 1;
+        deal(address(token1), address(protector), fee);
+        protector.setRepaymentFee(fee);
+        _expectFillRevert(IAavePositionProtector.UnexpectedTokenMovement.selector);
+
+        assertEq(token1.balanceOf(address(protector)), fee);
+    }
+
+    function test_revertWhen_UnexpectedTokenMovement_lenderLeavesRepaymentUncollected() external {
+        _expectMissingTransfer(
+            abi.encodeCall(IERC20.transferFrom, (address(protector), address(this), FLASH_LOAN_REPAYMENT))
+        );
+    }
+
+    function test_revertWhen_PriceBelowOracleFloor_collateralPriceRises() external {
+        uint256 collateralPrice = BUY_AMOUNT / COLLATERAL_SOLD + 1;
+        protector.setOraclePrices(collateralPrice, ORACLE_PRICE, TOKEN_DECIMALS, TOKEN_DECIMALS);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IAavePositionProtector.PriceBelowOracleFloor.selector, BUY_AMOUNT, COLLATERAL_SOLD * collateralPrice
+            )
+        );
+        _fill(quotedTrades);
+    }
+
+    function test_revertWhen_DebtNotReduced_positionStillOwesOriginalAmount() external {
+        GPv2Interaction.Data[][3] memory interactions;
+        interactions[2] = new GPv2Interaction.Data[](1);
+        interactions[2][0] =
+            GPv2Interaction.Data(address(protector), 0, abi.encodeCall(protector.setDebt, (INITIAL_DEBT)));
+
+        vm.expectRevert(IAavePositionProtector.DebtNotReduced.selector);
+        _fill(quotedTrades, interactions);
+    }
+
     function test_revertWhen_TargetHealthFactorMissed_fillRollsBack() external {
         protector.setHealthFactors(TRIGGER_HF, HF_ABOVE_TRIGGER);
         GPv2Trade.Data[] memory trades = _singleTrade();
@@ -233,7 +360,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         assertEq(token1.balanceOf(address(settlement)), SETTLEMENT_LIQUIDITY);
     }
 
-    function test_revertWhen_InvalidRule_borrowerRegistersDuringSettlement() external {
+    function test_revertWhen_InvalidRule_borrowerChangesProtectionDuringSettlement() external {
         GPv2Trade.Data[] memory trades = _singleTrade();
         IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
         GPv2Interaction.Data[][3] memory interactions;
@@ -307,6 +434,10 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         vm.prank(BORROWER);
         vm.expectRevert(IAavePositionProtector.InvalidRule.selector);
         protector.registerProtection(settings);
+
+        vm.prank(BORROWER);
+        vm.expectRevert(IAavePositionProtector.InvalidRule.selector);
+        protector.cancel();
     }
 
     function checkPreviewLocked(bytes calldata prefixed) external {
@@ -330,6 +461,22 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         }
 
         require(IERC20(asset).transferFrom(receiver, address(this), amount + premium));
+    }
+
+    function _deploy(address borrower) internal returns (MockBaseAavePositionProtector) {
+        return new MockBaseAavePositionProtector(
+            HANDLER, registry, CoWSettlement(address(settlement)), IAaveFlashLender(address(this)), router, borrower
+        );
+    }
+
+    function _expectFillRevert(bytes4 errorSelector) internal {
+        vm.expectRevert(errorSelector);
+        _fill(quotedTrades);
+    }
+
+    function _expectMissingTransfer(bytes memory transferCall) internal {
+        vm.mockCall(address(token1), transferCall, abi.encode(true));
+        _expectFillRevert(IAavePositionProtector.UnexpectedTokenMovement.selector);
     }
 
     function _quote(bytes32 appData) internal view returns (GPv2Order.Data memory order, bytes memory signature) {
