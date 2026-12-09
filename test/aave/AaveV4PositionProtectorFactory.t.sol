@@ -42,18 +42,27 @@ contract AaveV4PositionProtectorFactoryTest is CoWProtocol {
 
     function test_fuzz_success_factoryPredictsDistinctProtectorsAndReusesDeployments(address other) external {
         vm.assume(other != borrower && other != address(0));
+        assertEq(factory.getProtectors(other).length, 0);
+
+        vm.recordLogs();
         vm.prank(borrower);
         assertEq(address(factory.deploy(deps)), address(protector));
+        assertEq(vm.getRecordedLogs().length, 0);
 
         address predicted = factory.predict(other, deps);
         assertTrue(predicted != address(protector));
         assertEq(predicted.code.length, 0);
 
+        vm.expectEmit(address(factory));
+        emit AaveV4PositionProtectorFactory.ProtectorDeployed(other, predicted);
         vm.prank(other);
         AaveV4PositionProtector second = factory.deploy(deps);
 
         assertEq(address(second), predicted);
         assertEq(second.borrower(), other);
+        address[] memory listed = factory.getProtectors(other);
+        assertEq(listed.length, 1);
+        assertEq(listed[0], predicted);
         assertEq(factory.predict(borrower, deps), address(protector));
     }
 
@@ -67,6 +76,11 @@ contract AaveV4PositionProtectorFactoryTest is CoWProtocol {
         assertEq(address(factory.deploy(updated)), predicted);
         assertEq(address(factory.deploy(deps)), address(protector));
         vm.stopPrank();
+
+        address[] memory listed = factory.getProtectors(borrower);
+        assertEq(listed.length, 2);
+        assertEq(listed[0], address(protector));
+        assertEq(listed[1], predicted);
     }
 
     function test_fuzz_success_factoryRetriesDeploymentOnceManagerHasCode(bool replaceGiver) external {

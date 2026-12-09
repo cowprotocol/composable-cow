@@ -135,6 +135,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
         IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
 
+        assertTrue(protector.isProtectionActive());
         assertEq(inputs.config.market, address(this));
         assertFalse(inputs.needsProtection);
         assertEq(inputs.position.collateralBalance, 0);
@@ -175,15 +176,24 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         protector.registerProtection(settings);
     }
 
+    function test_success_cancelDeactivatesRuleWithoutExpiry() external {
+        vm.prank(BORROWER);
+        protector.cancel();
+
+        assertFalse(protector.isProtectionActive());
+    }
+
     function test_success_cancelRemovesExpiredRegistration() external {
         IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
         settings.expiry = uint32(block.timestamp + 1 seconds);
         bytes32 key = registry.hash(IConditionalOrder.ConditionalOrderParams(HANDLER, 0, ""));
         vm.prank(BORROWER);
         protector.registerProtection(settings);
+        assertTrue(protector.isProtectionActive());
         vm.warp(settings.expiry);
 
         // The config has expired, but the registry still holds the order.
+        assertFalse(protector.isProtectionActive());
         assertEq(protector.quoteInputs().config.market, address(0));
         assertTrue(registry.singleOrders(address(protector), key));
 
