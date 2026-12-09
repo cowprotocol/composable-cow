@@ -20,6 +20,7 @@ import {IConditionalOrder} from "../interfaces/IConditionalOrder.sol";
 import {BaseAavePositionProtector} from "./BaseAavePositionProtector.sol";
 
 /// @notice Sells the borrower's chosen collateral to repay their chosen debt on one Spoke.
+/// @author CoW Foundation
 contract AaveV4PositionProtector is BaseAavePositionProtector {
     using SafeERC20 for IERC20;
 

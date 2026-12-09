@@ -161,6 +161,30 @@ contract AaveV4PositionProtectorForkTest is Test {
         assertEq(address(quote.config.debtToken), SPOKE.getReserve(GHO_ID).underlying);
     }
 
+    function test_success_protectsPositionThatStartsBelowLiquidationThreshold() external onFork {
+        uint64 target = 1.25 ether;
+        _registerProtection(target, DISCOUNT_BPS);
+
+        // A lower WETH price takes the health factor below 1.
+        IPriceOracle oracle = IPriceOracle(SPOKE.ORACLE());
+        uint256 price = oracle.getReservePrice(WETH_ID);
+        vm.mockCall(address(oracle), abi.encodeCall(IPriceOracle.getReservePrice, (WETH_ID)), abi.encode(price * 3 / 4));
+        assertLt(SPOKE.getUserAccountData(borrower).healthFactor, 1 ether);
+        uint256 debtBefore = SPOKE.getUserTotalDebt(USDC_ID, borrower);
+
+        vm.prank(borrower);
+        vm.expectRevert(ISpoke.HealthFactorBelowThreshold.selector);
+        SPOKE.withdraw(WETH_ID, SELL_LIMIT, borrower);
+
+        // The same withdrawal succeeds through the router because repayment comes first.
+        Fill memory fill = _previewFill(SELL_LIMIT);
+        _settle(fill);
+
+        assertEq(SETTLEMENT.filledAmount(fill.uid), fill.order.buyAmount);
+        assertApproxEqAbs(debtBefore - SPOKE.getUserTotalDebt(USDC_ID, borrower), PRINCIPAL, 1);
+        assertGe(SPOKE.getUserAccountData(borrower).healthFactor, target);
+    }
+
     function test_success_unusedDebtApprovalIsRevoked() external onFork {
         Fill memory fill = _previewFill(SELL_LIMIT);
         uint256 debt = SPOKE.getUserTotalDebt(USDC_ID, borrower);

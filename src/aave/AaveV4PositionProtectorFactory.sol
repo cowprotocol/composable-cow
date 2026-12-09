@@ -13,6 +13,7 @@ import {IConditionalOrder} from "../interfaces/IConditionalOrder.sol";
 import {AaveV4PositionProtector} from "./AaveV4PositionProtector.sol";
 
 /// @notice Deploys one Protector per borrower for each set of contract addresses.
+/// @author CoW Foundation
 contract AaveV4PositionProtectorFactory {
     struct Dependencies {
         IConditionalOrder handler;
