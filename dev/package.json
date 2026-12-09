@@ -1,0 +1,7 @@
+{
+  "name": "composable-cow-dev",
+  "private": true,
+  "devDependencies": {
+    "solhint": "6.2.1"
+  }
+}

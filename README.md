@@ -186,6 +186,13 @@ Copy the `.env.example` to `.env` and set the applicable configuration variables
 
 ### Testing
 
+Pull requests check changed Solidity files under `src/`, `test/` and `script/` with Forge formatting and Solhint's declaration ordering rule. To run the same checks on a file with Node.js 20 or later:
+
+```sh
+npm ci --prefix dev --ignore-scripts
+bash dev/lint-solidity.sh src/types/GoodAfterTime.sol
+```
+
 Effort has been made to adhere as close as possible to [best practices](https://book.getfoundry.sh/guides/best-practices), with _unit_, _fuzzing_ and _fork_ tests being implemented.
 
 **NOTE:** Fuzz tests also include a `simulate` that runs full end-to-end integration testing, including the ability to settle conditional orders. Fork testing simulates end-to-end against production ethereum mainnet contracts, and as such requires `ETH_RPC_URL` to be defined (this should correspond to an archive node).
