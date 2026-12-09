@@ -361,6 +361,12 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         vm.clearMockedCalls();
 
         bytes memory supply = abi.encodeCall(IPool.supply, (address(weth), sellLimit - spent, borrower, 0));
+        // A successful response without moving the WETH leaves the Protector holding the refund.
+        vm.mockCall(address(pool), supply, "");
+        vm.expectRevert(IAavePositionProtector.UnexpectedTokenMovement.selector);
+        _settle(fill);
+        vm.clearMockedCalls();
+
         vm.mockCallRevert(address(pool), supply, abi.encodeWithSelector(Errors.ReservePaused.selector));
         vm.expectRevert(Errors.ReservePaused.selector);
         _settle(fill);
@@ -437,10 +443,20 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
 
     function test_success_quoteRequiresSelectedPairAndStandardRiskMode() external onFork {
         DataTypes.UserConfigurationMap memory user = pool.getUserConfiguration(borrower);
-        uint256 id = pool.getReserveData(0xdAC17F958D2ee523a2206206994597C13D831ec7).id; // Unused USDT reserve.
-        bytes memory readUser = abi.encodeCall(IPool.getUserConfiguration, (borrower));
-        for (uint256 extraFlags = 1; extraFlags <= 3; ++extraFlags) {
-            vm.mockCall(address(pool), readUser, abi.encode(user.data | (extraFlags << (2 * id))));
+        uint256 usdtId = pool.getReserveData(0xdAC17F958D2ee523a2206206994597C13D831ec7).id;
+        uint256 extraDebt = uint256(1) << (2 * usdtId);
+        uint256 extraCollateral = extraDebt << 1;
+        uint256 selectedCollateral = uint256(2) << (2 * pool.getReserveData(address(weth)).id);
+        uint256 selectedDebt = uint256(1) << (2 * pool.getReserveData(address(usdc)).id);
+        // Add an extra reserve, or replace the selected reserve with a different one.
+        uint256[4] memory invalid = [
+            user.data | extraCollateral,
+            user.data | extraDebt,
+            (user.data & ~selectedCollateral) | extraCollateral,
+            (user.data & ~selectedDebt) | extraDebt
+        ];
+        for (uint256 i; i < invalid.length; ++i) {
+            vm.mockCall(address(pool), abi.encodeCall(IPool.getUserConfiguration, (borrower)), abi.encode(invalid[i]));
             assertFalse(protector.quoteInputs().canQuote);
         }
         vm.clearMockedCalls();
