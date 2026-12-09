@@ -148,6 +148,24 @@ A watchtower must simulate funding first, then query balance-based handlers. `Tr
 
 For a TWAP with `t0 == 0`, calling `createWithContext` again can change the start time and create new fundable digests.
 
+## Aave protection during a flash loan
+
+The protector borrows from Aave to pay down the borrower’s existing debt. It sells enough collateral through CoW to repay the flash loan and its fee. If the borrower’s debt doesn’t fall or their health factor misses the target, the whole transaction reverts.
+
+## Aave V4 position protection
+
+A rule authorizes one collateral reserve to repay one debt reserve. Aave calculates the borrower's health factor across the entire account on that Spoke. For example, a WETH-to-USDC rule can sell WETH to repay USDC even when a separate GHO debt caused the health factor to fall. If that sale cannot reach the target health factor within the withdrawal allowance, the fill reverts. The borrower can choose a different pair or adjust the allowance.
+
+Unsold collateral normally goes back into the borrower's Aave position. If the Hub deposit cap is full or the amount buys zero shares, the Protector refunds the borrower's wallet. The final health-factor check applies in both cases.
+
+The Protector exposes the selected reserve IDs. Quote sizing must also read the other reserves and available Hub liquidity from Aave at the same block. A positive selected-pair quote check alone cannot guarantee that a withdrawal will succeed.
+
+## Aave V3 position protection
+
+A borrower can use the V3 Core Pool to repay variable USDC debt by selling WETH. Call `AaveV3PositionProtectorFactory.deploy(deps)` from the borrower account, register the Pool and underlying token pair with `registerProtection`, and approve the Protector to spend aWETH. The live aToken allowance limits how much collateral a fill can debit. Registration can happen before the position is opened.
+
+V3 supports one enabled collateral reserve and one variable-debt reserve with e-mode off. A fill repays the borrower's debt before withdrawing collateral. Unsold collateral goes back into the Pool, or to the borrower's wallet if the supply cap is full or the refund is too small to mint a share. The fill must still reach the target health factor. The rule stays active until the borrower cancels it or it expires.
+
 ## Developers
 
 ### Requirements
