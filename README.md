@@ -148,9 +148,23 @@ A watchtower must simulate funding first, then query balance-based handlers. `Tr
 
 For a TWAP with `t0 == 0`, calling `createWithContext` again can change the start time and create new fundable digests.
 
-## Aave protection during a flash loan
+## Aave position protection
 
-The protector borrows from Aave to pay down the borrower’s existing debt. It sells enough collateral through CoW to repay the flash loan and its fee. Protection can still run below a health factor of 1, when the position is also open to liquidation. If the borrower’s debt doesn’t fall or their health factor misses the target, the whole transaction reverts.
+A borrower can give a Protector permission to sell some of their Aave collateral through CoW and use the proceeds to reduce their debt. The Protector belongs to one borrower and registers the standing order with ComposableCoW. The market adapter handles Aave approvals, repayments, withdrawals, and deposits.
+
+### Set up protection
+
+1. Through the adapter, choose the market, collateral to sell, and debt to repay. Set a health factor that triggers protection, a higher target health factor, a maximum discount from the market oracle price, and an optional expiry.
+2. Give the adapter permission to withdraw the collateral you want available for sale. You can register before you borrow or grant that permission. When the health factor reaches your trigger, the position needs protection. A fill requires an active config, outstanding debt, and collateral the adapter can withdraw.
+3. The Watchtower reads `quoteInputs()` for the current position, oracle prices, and flash loan fee. It uses those inputs to build a full buy order for the debt token through the `AavePositionProtection` handler. The fill checks live conditions again. Protection can still run below a health factor of 1, when liquidation is also possible.
+
+### What happens during a fill
+
+1. A solver calls the CoW Flash Loan Router. The Protector checks the current config and trade, then borrows the debt token from Aave. The adapter uses that money to repay part of the borrower's existing Aave debt. Paying down the position first can make it possible to withdraw collateral for the sale.
+2. CoW verifies and fills the selected order. The Protector returns unsold collateral to the borrower's position or wallet through the adapter. It checks the oracle price floor against the collateral spent after refunds and sends the borrower any debt tokens left over after setting aside the flash loan repayment.
+3. Aave collects the flash loan principal and fee. The Protector checks that the selected position debt fell, the target health factor was reached, and its starting token balances were restored. If a check fails, the whole transaction reverts, including the trade and the debt repayment.
+
+The borrower can update or cancel protection between fills. An unfilled quote can still be used after a config change or after registering again if it meets the current checks and has time left. Cancel clears the rule and its ComposableCoW authorization. Revoke the market's withdrawal approval separately if you want to remove that permission too.
 
 ## Aave V4 position protection
 

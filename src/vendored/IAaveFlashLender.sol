@@ -12,9 +12,6 @@ interface IAaveFlashLender {
         uint16 referralCode
     ) external;
 
-    /// @notice Returns the pool settings for this asset as a bitmap.
-    function getConfiguration(address asset) external view returns (uint256);
-
     /// @notice Total flash-loan premium in basis points.
     function FLASHLOAN_PREMIUM_TOTAL() external view returns (uint128);
 }

@@ -18,6 +18,7 @@ import {GPv2Signing} from "cowprotocol/contracts/mixins/GPv2Signing.sol";
 import {IAavePositionProtector} from "./interfaces/IAavePositionProtector.sol";
 
 /// @notice Shared rules for selling collateral through CoW to repay Aave debt.
+/// @author CoW Foundation
 abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionProtector {
     using SafeERC20 for IERC20;
 
@@ -62,12 +63,6 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         _;
     }
 
-    /// @notice A loan needs a rule that exists and has time left.
-    modifier whenProtectionIsActive() {
-        require(_isProtectionActive(config.market, config.expiry), InvalidRule());
-        _;
-    }
-
     constructor(
         IConditionalOrder handler_,
         ComposableCoW registry,
@@ -103,9 +98,11 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData)
         external
         override
-        whenProtectionIsActive
     {
         PositionProtectionConfig memory settings = config;
+
+        // A loan needs a rule that exists and has time left.
+        require(_isProtectionActive(settings.market, settings.expiry), InvalidRule());
 
         // Only the router may borrow this debt token from the configured lender.
         require(
@@ -373,7 +370,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         uint256 sellLimit,
         uint256 buyAmount,
         bytes memory callbackData
-    ) internal returns (uint256 debit) {
+    ) internal returns (uint256) {
         IERC20 collateral = settings.collateralToken;
         uint256 withdrawn = _withdrawCollateral(settings, sellLimit);
 

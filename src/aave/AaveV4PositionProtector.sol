@@ -24,10 +24,6 @@ import {BaseAavePositionProtector} from "./BaseAavePositionProtector.sol";
 contract AaveV4PositionProtector is BaseAavePositionProtector {
     using SafeERC20 for IERC20;
 
-    // V3 uses bit 56 for active, 60 for paused and 63 for flash loans.
-    uint256 internal constant FLASH_LOAN_ALLOWED = (1 << 56) | (1 << 63);
-    uint256 internal constant FLASH_LOAN_FLAGS = FLASH_LOAN_ALLOWED | (1 << 60);
-
     /// @notice The oracle gave a price of zero.
     error InvalidOraclePrice();
 
@@ -197,10 +193,6 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
 
         // Skip the sale if either reserve or manager blocks it.
         if (!eligible || !_managerEnabled(spoke, address(GIVER)) || !_managerEnabled(spoke, address(TAKER))) return p;
-
-        // The V3 pool must let us borrow this debt token in a flash loan.
-        uint256 flags = FLASH_LENDER.getConfiguration(address(config.debtToken));
-        if ((flags & FLASH_LOAN_FLAGS) != FLASH_LOAN_ALLOWED) return p;
 
         p.debt = debt;
         p.allowance = _withdrawAllowance(spoke);

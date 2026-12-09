@@ -399,21 +399,6 @@ contract AaveV4PositionProtectorForkTest is Test {
         }
     }
 
-    function test_success_quoteRequiresFlashLoan() external onFork {
-        uint256 active = 1 << 56;
-        uint256 paused = 1 << 60;
-        uint256 flashEnabled = 1 << 63;
-        uint256[3] memory invalid = [active, flashEnabled, active | flashEnabled | paused];
-        for (uint256 i; i < invalid.length; ++i) {
-            vm.mockCall(
-                address(LENDER),
-                abi.encodeCall(IAaveFlashLender.getConfiguration, (address(USDC))),
-                abi.encode(invalid[i])
-            );
-            assertEq(protector.quoteInputs().position.collateralBalance, 0);
-        }
-    }
-
     function test_success_quoteRequiresCollateralSharesAndPositiveSavedFactor() external onFork {
         ISpoke.UserPosition memory position = SPOKE.getUserPosition(WETH_ID, borrower);
         bytes memory readPosition = abi.encodeCall(ISpoke.getUserPosition, (WETH_ID, borrower));

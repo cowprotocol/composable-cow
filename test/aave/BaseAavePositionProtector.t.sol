@@ -2,8 +2,6 @@
 pragma solidity ^0.8.30;
 
 import {IERC20 as OZToken} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {CoWSettlement} from "../../src/vendored/CoWSettlement.sol";
-import {IAaveFlashLender} from "../../src/vendored/IAaveFlashLender.sol";
 import {GPv2AllowListAuthentication} from "cowprotocol/contracts/GPv2AllowListAuthentication.sol";
 import {
     GPv2Settlement,
@@ -14,322 +12,479 @@ import {
     IERC20
 } from "cowprotocol/contracts/GPv2Settlement.sol";
 
-import {IFlashLoanRouter, Loan} from "../../src/vendored/IFlashLoanRouter.sol";
-import {BaseAavePositionProtector} from "../../src/aave/BaseAavePositionProtector.sol";
-import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
 import {ComposableCoW} from "../../src/ComposableCoW.sol";
+import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
 import {IConditionalOrder} from "../../src/interfaces/IConditionalOrder.sol";
 import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol";
+import {ConditionalOrdersUtilsLib} from "../../src/types/ConditionalOrdersUtilsLib.sol";
+import {CoWSettlement} from "../../src/vendored/CoWSettlement.sol";
+import {IAaveFlashLender} from "../../src/vendored/IAaveFlashLender.sol";
+import {IFlashLoanRouter, Loan} from "../../src/vendored/IFlashLoanRouter.sol";
 import {CoWProtocol} from "../helpers/CoWProtocol.t.sol";
+import {MockBaseAavePositionProtector} from "../helpers/MockBaseAavePositionProtector.sol";
 import {GPv2TradeEncoder} from "../vendored/GPv2TradeEncoder.sol";
-
-// Only the market is simulated. The registry, router, Settlement and relayer execute their normal code.
-contract TestMarketProtector is BaseAavePositionProtector {
-    uint256 internal debt = 100;
-    uint256 internal startingHF = 1.1 ether;
-
-    constructor(
-        IConditionalOrder handler,
-        ComposableCoW registry,
-        GPv2Settlement settlement,
-        IFlashLoanRouter router,
-        address owner
-    )
-        BaseAavePositionProtector(
-            handler,
-            registry,
-            CoWSettlement(address(settlement)),
-            IAaveFlashLender(msg.sender),
-            router,
-            owner
-        )
-    {}
-
-    function setStartingHealthFactor(uint256 hf) external {
-        startingHF = hf;
-    }
-
-    function registerProtection(PositionProtectionConfig calldata settings) external onlyBorrower whenIdle {
-        _registerProtection(settings);
-    }
-
-    function _position(PositionProtectionConfig memory settings) internal view override returns (Position memory p) {
-        p.debt = debt;
-        p.healthFactor = _healthFactor(settings.market);
-        p.allowance = settings.collateralToken.allowance(BORROWER, address(this));
-        if (p.allowance != 0 && p.debt != 0 && _isInTriggerRange(p.healthFactor, settings.triggerHF)) {
-            p.collateralBalance = settings.collateralToken.balanceOf(BORROWER);
-        }
-    }
-
-    function _debtBalance(PositionProtectionConfig memory) internal view override returns (uint256) {
-        return debt;
-    }
-
-    function _healthFactor(address) internal view override returns (uint256) {
-        return debt == 100 ? startingHF : 2 ether;
-    }
-
-    function _marketPrices(PositionProtectionConfig memory)
-        internal
-        pure
-        override
-        returns (uint256, uint256, uint8, uint8)
-    {
-        return (1, 1, 18, 18);
-    }
-
-    function _repayPositionDebt(PositionProtectionConfig memory settings, uint256 amount) internal override {
-        debt -= amount;
-        require(settings.debtToken.transfer(address(FLASH_LENDER), amount));
-    }
-
-    function _withdrawCollateral(PositionProtectionConfig memory settings, uint256 amount)
-        internal
-        override
-        returns (uint256)
-    {
-        require(settings.collateralToken.transferFrom(BORROWER, address(this), amount));
-        return amount;
-    }
-
-    function _refundUnusedCollateral(PositionProtectionConfig memory settings, uint256 amount)
-        internal
-        override
-        returns (uint256)
-    {
-        require(settings.collateralToken.transfer(BORROWER, amount));
-        return amount;
-    }
-}
 
 contract BaseAavePositionProtectorTest is CoWProtocol {
     uint128 public constant FLASHLOAN_PREMIUM_TOTAL = 500;
-    AavePositionProtection internal immutable handler = new AavePositionProtection();
+
+    uint256 internal constant INITIAL_COLLATERAL = 100;
+    uint256 internal constant INITIAL_DEBT = 100;
+    uint64 internal constant TRIGGER_HF = 1.1 ether;
+    uint64 internal constant TARGET_HF = 1.5 ether;
+    uint256 internal constant HEALTH_FACTOR_AFTER_REPAYMENT = 2 ether;
+    uint256 internal constant LIQUIDATION_THRESHOLD = 1 ether;
+    uint256 internal constant BELOW_LIQUIDATION_THRESHOLD = 0.99 ether;
+    uint256 internal constant HF_ABOVE_TRIGGER = 1.2 ether;
+    uint256 internal constant ORACLE_PRICE = 1;
+    uint8 internal constant TOKEN_DECIMALS = 18;
+
+    uint256 internal constant PRINCIPAL = 40;
+    uint256 internal constant FLASH_LOAN_REPAYMENT =
+        PRINCIPAL + PRINCIPAL * FLASHLOAN_PREMIUM_TOTAL / ConditionalOrdersUtilsLib.MAX_BPS;
+    uint256 internal constant SELL_LIMIT = 50;
+    uint256 internal constant BUY_AMOUNT = 50;
+    uint256 internal constant SETTLEMENT_LIQUIDITY = 2 * BUY_AMOUNT;
+    uint256 internal constant COLLATERAL_CLEARING_PRICE = 2;
+    uint256 internal constant DEBT_CLEARING_PRICE = 1;
+    uint256 internal constant COLLATERAL_SOLD = BUY_AMOUNT * DEBT_CLEARING_PRICE / COLLATERAL_CLEARING_PRICE;
+    uint256 internal constant DEBT_TOKEN_INDEX = 1;
+    uint32 internal constant ORDER_VALID_TO = type(uint32).max;
+    bytes32 internal constant DEFAULT_APP_DATA = bytes32(0);
+    bytes32 internal constant OTHER_APP_DATA = keccak256("another quote");
+
+    AavePositionProtection internal immutable HANDLER = new AavePositionProtection();
+    address internal immutable BORROWER = makeAddr("borrower");
+
     ComposableCoW internal registry;
     IFlashLoanRouter internal router;
-    TestMarketProtector internal protector;
+    MockBaseAavePositionProtector internal protector;
+    GPv2Trade.Data[] internal quotedTrades;
     bool internal repeatLenderCallback;
-    address internal immutable borrower = makeAddr("borrower");
 
     function setUp() public override {
         super.setUp();
+
         registry = new ComposableCoW(address(settlement));
-        // Deploy the mainnet creation bytecode with the local Settlement as its constructor argument.
+
+        // Use the upstream router with the local Settlement.
         router = IFlashLoanRouter(deployCode("./test/vendored/FlashLoanRouter.json", abi.encode(settlement)));
         GPv2AllowListAuthentication allowList = GPv2AllowListAuthentication(address(settlement.authenticator()));
         vm.prank(admin.addr);
         allowList.addSolver(address(router));
-        protector = new TestMarketProtector(handler, registry, settlement, router, borrower);
 
-        deal(address(token0), borrower, 100);
-        deal(address(token1), address(this), 100);
-        deal(address(token1), address(settlement), 100);
-        vm.startPrank(borrower);
-        token0.approve(address(protector), 100);
+        protector = _deploy(BORROWER);
+
+        protector.setDebt(INITIAL_DEBT);
+        protector.setHealthFactors(TRIGGER_HF, HEALTH_FACTOR_AFTER_REPAYMENT);
+        protector.setOraclePrices(ORACLE_PRICE, ORACLE_PRICE, TOKEN_DECIMALS, TOKEN_DECIMALS);
+        deal(address(token0), BORROWER, INITIAL_COLLATERAL);
+        deal(address(token1), address(this), PRINCIPAL);
+
+        // Fund batches with two trades so the rejection tests isolate order validation.
+        deal(address(token1), address(settlement), SETTLEMENT_LIQUIDITY);
+
+        vm.startPrank(BORROWER);
+        token0.approve(address(protector), INITIAL_COLLATERAL);
         protector.registerProtection(
             IAavePositionProtector.PositionProtectionConfig({
                 market: address(this),
                 collateralToken: OZToken(address(token0)),
                 debtToken: OZToken(address(token1)),
-                triggerHF: 1.1 ether,
-                targetHF: 1.5 ether,
+                triggerHF: TRIGGER_HF,
+                targetHF: TARGET_HF,
                 expiry: 0,
                 maxOraclePriceDiscountBps: 0
             })
         );
         vm.stopPrank();
+        quotedTrades.push(_trade(DEFAULT_APP_DATA));
     }
 
-    function test_quoteNeedsProtectionEvenWhenMarketCannotQuote() public {
-        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
-        assertTrue(inputs.needsProtection);
-        assertEq(inputs.position.collateralBalance, 100);
-        assertEq(inputs.flashLoanFeeBps, FLASHLOAN_PREMIUM_TOTAL);
+    function test_revertWhen_InvalidDeployment_borrowerOrRelayerIsZero() external {
+        vm.expectRevert(IAavePositionProtector.InvalidDeployment.selector);
+        _deploy(address(0));
 
-        // The collateral and health factor stay the same when the borrower revokes approval.
-        vm.prank(borrower);
+        vm.mockCall(address(settlement), abi.encodeCall(CoWSettlement.vaultRelayer, ()), abi.encode(address(0)));
+        vm.expectRevert(IAavePositionProtector.InvalidDeployment.selector);
+        _deploy(BORROWER);
+    }
+
+    function test_success_quoteIncludesCollateralAndLoanTerms() external {
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
+
+        assertEq(protector.borrower(), BORROWER);
+        assertTrue(inputs.needsProtection);
+        assertEq(inputs.position.collateralBalance, INITIAL_COLLATERAL);
+        assertEq(inputs.flashLender, address(this));
+        assertEq(inputs.flashLoanFeeBps, FLASHLOAN_PREMIUM_TOTAL);
+    }
+
+    function test_success_quoteStillReportsNeedWithoutCollateralApproval() external {
+        vm.prank(BORROWER);
         token0.approve(address(protector), 0);
-        inputs = protector.quoteInputs();
+
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
+
         assertTrue(inputs.needsProtection);
         assertEq(inputs.position.collateralBalance, 0);
         assertEq(inputs.flashLender, address(0));
+    }
 
-        inputs.config.triggerHF = 1.05 ether;
-        vm.prank(borrower);
-        protector.registerProtection(inputs.config);
-        inputs = protector.quoteInputs();
+    function test_success_recoveredPositionNeedsNoNewQuoteAndRejectsOldFill() external {
+        protector.setHealthFactors(HF_ABOVE_TRIGGER, HEALTH_FACTOR_AFTER_REPAYMENT);
+
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
+
         assertEq(inputs.config.market, address(this));
         assertFalse(inputs.needsProtection);
         assertEq(inputs.position.collateralBalance, 0);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(IAavePositionProtector.IneligibleHealthFactor.selector, HF_ABOVE_TRIGGER)
+        );
+        _fill(quotedTrades);
     }
 
-    function test_registrationRejectsAnEmptyMarket() public {
+    function test_revertWhen_InvalidRule_marketIsZero() external {
         IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
         settings.market = address(0);
-        vm.prank(borrower);
+
+        vm.prank(BORROWER);
         vm.expectRevert(IAavePositionProtector.InvalidRule.selector);
         protector.registerProtection(settings);
+
         assertEq(protector.quoteInputs().config.market, address(this));
     }
 
-    function test_onlyBorrowerCanRegisterThroughAdapter() public {
+    function test_revertWhen_BorrowerOnly_otherAccountChangesProtection() external {
         IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
+
         vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
+        protector.registerProtection(settings);
+
+        vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
+        protector.cancel();
+    }
+
+    function test_revertWhen_UnsupportedPosition_tokensAreIdentical() external {
+        IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
+        settings.debtToken = settings.collateralToken;
+
+        vm.prank(BORROWER);
+        vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
         protector.registerProtection(settings);
     }
 
-    function test_expiredRuleCanStillBeRemovedFromRegistry() public {
-        vm.startPrank(borrower);
-        token0.approve(address(protector), 0);
+    function test_success_cancelRemovesExpiredRegistration() external {
         IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
-        settings.expiry = uint32(block.timestamp + 1);
+        settings.expiry = uint32(block.timestamp + 1 seconds);
+        bytes32 key = registry.hash(IConditionalOrder.ConditionalOrderParams(HANDLER, 0, ""));
+        vm.prank(BORROWER);
         protector.registerProtection(settings);
         vm.warp(settings.expiry);
 
-        bytes32 key = registry.hash(IConditionalOrder.ConditionalOrderParams(handler, 0, ""));
+        // The config has expired, but the registry still holds the order.
         assertEq(protector.quoteInputs().config.market, address(0));
         assertTrue(registry.singleOrders(address(protector), key));
+
+        vm.startPrank(BORROWER);
         protector.cancel();
         protector.cancel();
-        assertFalse(registry.singleOrders(address(protector), key));
         vm.stopPrank();
+
+        assertFalse(registry.singleOrders(address(protector), key));
     }
 
-    function test_lenderMustCallBackExactlyOnce() public {
-        GPv2Trade.Data[] memory trades = new GPv2Trade.Data[](1);
-        trades[0] = _trade(0);
-        GPv2Interaction.Data[][3] memory interactions;
+    function test_revertWhen_InvalidRule_borrowerCancelsAfterQuote() external {
+        vm.prank(BORROWER);
+        protector.cancel();
+        _expectFillRevert(IAavePositionProtector.InvalidRule.selector);
+    }
 
-        vm.mockCall(address(this), abi.encodeWithSelector(IAaveFlashLender.flashLoanSimple.selector), bytes(""));
+    function test_revertWhen_InvalidLoan_callerIsNotRouter() external {
         vm.expectRevert(IAavePositionProtector.InvalidLoan.selector);
-        _fill(trades, interactions);
+        protector.flashLoanAndCallBack(address(this), address(token1), PRINCIPAL, "");
+    }
 
-        vm.clearMockedCalls();
+    function test_revertWhen_InvalidLoan_positionDebtFallsBelowPrincipal() external {
+        protector.setDebt(PRINCIPAL - 1);
+        _expectFillRevert(IAavePositionProtector.InvalidLoan.selector);
+    }
+
+    function test_revertWhen_InsufficientCollateralAllowance_borrowerLowersApproval() external {
+        vm.prank(BORROWER);
+        token0.approve(address(protector), SELL_LIMIT - 1);
+        _expectFillRevert(IAavePositionProtector.InsufficientCollateralAllowance.selector);
+    }
+
+    function test_revertWhen_UnsupportedPosition_collateralFallsBelowSellLimit() external {
+        deal(address(token0), BORROWER, SELL_LIMIT - 1);
+        _expectFillRevert(IAavePositionProtector.UnsupportedPosition.selector);
+    }
+
+    function test_revertWhen_InvalidLoan_callbackIsNotSettle() external {
+        bytes memory callback = abi.encodePacked(uint256(0), CoWSettlement.vaultRelayer.selector);
+
+        vm.prank(address(router));
+        vm.expectRevert(IAavePositionProtector.InvalidLoan.selector);
+        protector.flashLoanAndCallBack(address(this), address(token1), PRINCIPAL, callback);
+    }
+
+    function test_revertWhen_InvalidLoan_batchHasNoMatchingTrade() external {
+        quotedTrades[0].signature = abi.encodePacked(BORROWER, quotedTrades[0].signature);
+        _expectFillRevert(IAavePositionProtector.InvalidLoan.selector);
+    }
+
+    function test_revertWhen_InvalidRule_buyTokenIsNotDebtToken() external {
+        quotedTrades[0].buyTokenIndex = quotedTrades[0].sellTokenIndex;
+        _expectFillRevert(IAavePositionProtector.InvalidRule.selector);
+    }
+
+    function test_revertWhen_InvalidOrderExpiry_orderHasExpired() external {
+        vm.warp(quotedTrades[0].validTo);
+        _expectFillRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
+    }
+
+    function test_revertWhen_InvalidLoan_buyAmountDoesNotCoverFee() external {
+        quotedTrades[0].buyAmount = FLASH_LOAN_REPAYMENT - 1;
+        _expectFillRevert(IAavePositionProtector.InvalidLoan.selector);
+    }
+
+    function test_revertWhen_InvalidLoan_lenderSkipsCallback() external {
+        GPv2Trade.Data[] memory trades = _singleTrade();
+
+        vm.mockCall(address(this), abi.encodeWithSelector(IAaveFlashLender.flashLoanSimple.selector), "");
+        vm.expectRevert(IAavePositionProtector.InvalidLoan.selector);
+        _fill(trades);
+
+        assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL);
+    }
+
+    function test_revertWhen_InvalidLoan_lenderCallsBackTwice() external {
+        GPv2Trade.Data[] memory trades = _singleTrade();
         repeatLenderCallback = true;
+
         vm.expectRevert(IAavePositionProtector.InvalidLoan.selector);
-        _fill(trades, interactions);
-        assertEq(token0.balanceOf(borrower), 100);
+        _fill(trades);
+
+        assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL);
     }
 
-    function test_routedFillReturnsPriceImprovementAndChecksCaller() public {
-        deal(address(token0), address(protector), 7);
-        deal(address(token1), address(protector), 9);
-        GPv2Trade.Data[] memory trades = new GPv2Trade.Data[](1);
-        trades[0] = _trade(0);
-        GPv2Interaction.Data[][3] memory interactions;
-        interactions[0] = new GPv2Interaction.Data[](1);
-        interactions[0][0] =
-            GPv2Interaction.Data(address(this), 0, abi.encodeCall(this.checkOtherCaller, (trades[0].signature)));
+    function test_success_fillReturnsSurplusAndPreservesExistingBalances() external {
+        uint256 prefundedCollateral = 7;
+        uint256 prefundedDebtTokens = 9;
+        deal(address(token0), address(protector), prefundedCollateral);
+        deal(address(token1), address(protector), prefundedDebtTokens);
+        GPv2Trade.Data[] memory trades = _singleTrade();
+
         vm.expectEmit(address(protector));
-        emit IAavePositionProtector.ProtectionUsed(25, 2 ether);
-        _fill(trades, interactions);
-        assertEq(token0.balanceOf(borrower), 75);
+        emit IAavePositionProtector.ProtectionUsed(COLLATERAL_SOLD, HEALTH_FACTOR_AFTER_REPAYMENT);
+        _fill(trades);
+
+        assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL - COLLATERAL_SOLD);
+        assertEq(token1.balanceOf(BORROWER), BUY_AMOUNT - FLASH_LOAN_REPAYMENT);
+        assertEq(token0.balanceOf(address(protector)), prefundedCollateral);
+        assertEq(token1.balanceOf(address(protector)), prefundedDebtTokens);
+        assertEq(token1.balanceOf(address(this)), PRINCIPAL + FLASH_LOAN_REPAYMENT);
         assertEq(token0.allowance(address(protector), relayer), 0);
-        assertEq(token0.balanceOf(address(protector)), 7);
-        assertEq(token1.balanceOf(address(protector)), 9);
-        // Buying 50 covers 40 principal and 2 premium, leaving 8 for the borrower.
-        assertEq(token1.balanceOf(borrower), 8);
-        assertEq(token1.balanceOf(address(this)), 142);
         assertEq(token1.allowance(address(protector), address(this)), 0);
     }
 
-    function test_rescueAtLiquidationThreshold() public {
-        _assertRescueAt(1 ether);
+    function test_success_fillRescuesAtLiquidationThreshold() external {
+        _assertRescueAt(LIQUIDATION_THRESHOLD);
     }
 
-    function test_rescueBelowLiquidationThreshold() public {
-        _assertRescueAt(0.99 ether);
+    function test_success_fillRescuesBelowLiquidationThreshold() external {
+        _assertRescueAt(BELOW_LIQUIDATION_THRESHOLD);
     }
 
-    function test_missedHealthTargetRollsBackTheWholeFill() public {
-        IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
-        settings.targetHF = 2.1 ether;
-        vm.prank(borrower);
-        protector.registerProtection(settings);
+    function test_revertWhen_UnexpectedTokenMovement_principalDoesNotArrive() external {
+        _expectMissingTransfer(abi.encodeCall(IERC20.transfer, (address(protector), PRINCIPAL)));
+    }
 
-        GPv2Trade.Data[] memory trades = new GPv2Trade.Data[](1);
-        trades[0] = _trade(0);
+    function test_revertWhen_UnexpectedTokenMovement_saleProceedsDoNotArrive() external {
+        _expectMissingTransfer(abi.encodeCall(IERC20.transfer, (address(protector), BUY_AMOUNT)));
+    }
+
+    function test_revertWhen_UnexpectedTokenMovement_repaymentWouldUseExistingFunds() external {
+        uint256 fee = BUY_AMOUNT - FLASH_LOAN_REPAYMENT + 1;
+        deal(address(token1), address(protector), fee);
+        protector.setRepaymentFee(fee);
+        _expectFillRevert(IAavePositionProtector.UnexpectedTokenMovement.selector);
+
+        assertEq(token1.balanceOf(address(protector)), fee);
+    }
+
+    function test_revertWhen_UnexpectedTokenMovement_lenderLeavesRepaymentUncollected() external {
+        _expectMissingTransfer(
+            abi.encodeCall(IERC20.transferFrom, (address(protector), address(this), FLASH_LOAN_REPAYMENT))
+        );
+    }
+
+    function test_revertWhen_PriceBelowOracleFloor_collateralPriceRises() external {
+        uint256 collateralPrice = BUY_AMOUNT / COLLATERAL_SOLD + 1;
+        protector.setOraclePrices(collateralPrice, ORACLE_PRICE, TOKEN_DECIMALS, TOKEN_DECIMALS);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IAavePositionProtector.PriceBelowOracleFloor.selector, BUY_AMOUNT, COLLATERAL_SOLD * collateralPrice
+            )
+        );
+        _fill(quotedTrades);
+    }
+
+    function test_revertWhen_DebtNotReduced_positionStillOwesOriginalAmount() external {
         GPv2Interaction.Data[][3] memory interactions;
-        vm.expectRevert(abi.encodeWithSelector(IAavePositionProtector.TargetHealthFactorMissed.selector, 2 ether));
-        _fill(trades, interactions);
+        interactions[2] = new GPv2Interaction.Data[](1);
+        interactions[2][0] =
+            GPv2Interaction.Data(address(protector), 0, abi.encodeCall(protector.setDebt, (INITIAL_DEBT)));
 
-        assertEq(protector.quoteInputs().position.debt, 100);
-        assertEq(token0.balanceOf(borrower), 100);
-        assertEq(token0.allowance(borrower, address(protector)), 100);
-        assertEq(token1.balanceOf(borrower), 0);
-        assertEq(token1.balanceOf(address(this)), 100);
-        assertEq(token1.balanceOf(address(settlement)), 100);
+        vm.expectRevert(IAavePositionProtector.DebtNotReduced.selector);
+        _fill(quotedTrades, interactions);
     }
 
-    function test_registrationStaysLockedDuringSettlement() public {
-        GPv2Trade.Data[] memory trades = new GPv2Trade.Data[](1);
-        trades[0] = _trade(0);
+    function test_revertWhen_TargetHealthFactorMissed_fillRollsBack() external {
+        protector.setHealthFactors(TRIGGER_HF, HF_ABOVE_TRIGGER);
+        GPv2Trade.Data[] memory trades = _singleTrade();
+
+        vm.expectRevert(
+            abi.encodeWithSelector(IAavePositionProtector.TargetHealthFactorMissed.selector, HF_ABOVE_TRIGGER)
+        );
+        _fill(trades);
+
+        assertEq(protector.quoteInputs().position.debt, INITIAL_DEBT);
+        assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL);
+        assertEq(token0.allowance(BORROWER, address(protector)), INITIAL_COLLATERAL);
+        assertEq(token1.balanceOf(BORROWER), 0);
+        assertEq(token1.balanceOf(address(this)), PRINCIPAL);
+        assertEq(token1.balanceOf(address(settlement)), SETTLEMENT_LIQUIDITY);
+    }
+
+    function test_revertWhen_InvalidRule_borrowerChangesProtectionDuringSettlement() external {
+        GPv2Trade.Data[] memory trades = _singleTrade();
+        IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
         GPv2Interaction.Data[][3] memory interactions;
         interactions[0] = new GPv2Interaction.Data[](1);
-        interactions[0][0] = GPv2Interaction.Data(
-            address(this), 0, abi.encodeCall(this.checkRegistrationLocked, (protector.quoteInputs().config))
-        );
+        interactions[0][0] =
+            GPv2Interaction.Data(address(this), 0, abi.encodeCall(this.checkRegistrationLocked, (settings)));
+
         _fill(trades, interactions);
     }
 
-    function checkRegistrationLocked(IAavePositionProtector.PositionProtectionConfig calldata settings) external {
-        vm.prank(borrower);
-        vm.expectRevert(IAavePositionProtector.InvalidRule.selector);
-        protector.registerProtection(settings);
+    function test_success_idlePreviewAcceptsRegisteredOrder() external {
+        (GPv2Order.Data memory order, bytes memory signature) = _quote(DEFAULT_APP_DATA);
+        bytes32 digest = GPv2Order.hash(order, settlement.domainSeparator());
+
+        assertEq(bytes32(protector.isValidSignature(digest, signature)), bytes32(protector.isValidSignature.selector));
     }
 
-    function test_idlePreviewAcceptsTheRegisteredOrderButSettlementNeedsTheLoan() public {
-        (GPv2Order.Data memory order, bytes memory signature) = _quote(0);
+    function test_revertWhen_InvalidLoan_settlementVerifiesWhileIdle() external {
+        (GPv2Order.Data memory order, bytes memory signature) = _quote(DEFAULT_APP_DATA);
         bytes32 digest = GPv2Order.hash(order, settlement.domainSeparator());
-        assertEq(bytes32(protector.isValidSignature(digest, signature)), bytes32(protector.isValidSignature.selector));
 
         vm.prank(address(settlement));
         vm.expectRevert(IAavePositionProtector.InvalidLoan.selector);
         protector.isValidSignature(digest, signature);
     }
 
-    function test_matchingSignatureStillHasToAuthorizeActualTrade() public {
-        GPv2Trade.Data[] memory trades = new GPv2Trade.Data[](1);
-        trades[0] = _trade(0);
-        trades[0].appData = bytes32(uint256(1));
-        _assertSettlementRejects(trades);
+    function test_revertWhen_InvalidLoan_otherCallerVerifiesDuringSettlement() external {
+        GPv2Trade.Data[] memory trades = _singleTrade();
+        GPv2Interaction.Data[][3] memory interactions;
+        interactions[0] = new GPv2Interaction.Data[](1);
+        interactions[0][0] =
+            GPv2Interaction.Data(address(this), 0, abi.encodeCall(this.checkPreviewLocked, (trades[0].signature)));
+
+        _fill(trades, interactions);
     }
 
-    function test_secondTradeCannotUseThisLoan() public {
+    function test_revertWhen_tradeDiffersFromSignedOrder() external {
+        GPv2Trade.Data[] memory trades = _singleTrade();
+        trades[0].appData = OTHER_APP_DATA;
+
+        vm.expectRevert(bytes("Settlement reverted"));
+        _fill(trades);
+
+        assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL);
+    }
+
+    function test_revertWhen_sameOrderFillsTwiceInOneBatch() external {
         GPv2Trade.Data[] memory trades = new GPv2Trade.Data[](2);
-        trades[0] = _trade(0);
+        trades[0] = _trade(DEFAULT_APP_DATA);
         trades[1] = trades[0];
-        _assertSettlementRejects(trades);
-        trades[1] = _trade(bytes32(uint256(1)));
-        _assertSettlementRejects(trades);
+
+        vm.expectRevert(bytes("Settlement reverted"));
+        _fill(trades);
+
+        assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL);
     }
 
-    function checkOtherCaller(bytes calldata prefixed) external {
+    function test_revertWhen_secondOrderUsesSameLoan() external {
+        GPv2Trade.Data[] memory trades = new GPv2Trade.Data[](2);
+        trades[0] = _trade(DEFAULT_APP_DATA);
+        trades[1] = _trade(OTHER_APP_DATA);
+
+        vm.expectRevert(bytes("Settlement reverted"));
+        _fill(trades);
+
+        assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL);
+    }
+
+    // Settlement calls this interaction while the loan is open.
+    function checkRegistrationLocked(IAavePositionProtector.PositionProtectionConfig calldata settings) external {
+        vm.prank(BORROWER);
+        vm.expectRevert(IAavePositionProtector.InvalidRule.selector);
+        protector.registerProtection(settings);
+
+        vm.prank(BORROWER);
+        vm.expectRevert(IAavePositionProtector.InvalidRule.selector);
+        protector.cancel();
+    }
+
+    function checkPreviewLocked(bytes calldata prefixed) external {
+        // Settlement strips the owner's address before passing the signature to the Protector.
         bytes calldata signature = prefixed[20:];
         GPv2Order.Data memory order = abi.decode(signature, (GPv2Order.Data));
         bytes32 digest = GPv2Order.hash(order, settlement.domainSeparator());
+
         vm.expectRevert(IAavePositionProtector.InvalidLoan.selector);
         protector.isValidSignature(digest, signature);
     }
 
     // Aave transfers the principal before the callback and collects repayment afterwards.
     function flashLoanSimple(address receiver, address asset, uint256 amount, bytes calldata data, uint16) external {
-        uint256 premium = amount * FLASHLOAN_PREMIUM_TOTAL / 10_000;
+        uint256 premium = amount * FLASHLOAN_PREMIUM_TOTAL / ConditionalOrdersUtilsLib.MAX_BPS;
         require(IERC20(asset).transfer(receiver, amount));
         require(IAavePositionProtector(receiver).executeOperation(asset, amount, premium, msg.sender, data));
+
         if (repeatLenderCallback) {
             require(IAavePositionProtector(receiver).executeOperation(asset, amount, premium, msg.sender, data));
         }
+
         require(IERC20(asset).transferFrom(receiver, address(this), amount + premium));
+    }
+
+    function _deploy(address borrower) internal returns (MockBaseAavePositionProtector) {
+        return new MockBaseAavePositionProtector(
+            HANDLER, registry, CoWSettlement(address(settlement)), IAaveFlashLender(address(this)), router, borrower
+        );
+    }
+
+    function _expectFillRevert(bytes4 errorSelector) internal {
+        vm.expectRevert(errorSelector);
+        _fill(quotedTrades);
+    }
+
+    function _expectMissingTransfer(bytes memory transferCall) internal {
+        vm.mockCall(address(token1), transferCall, abi.encode(true));
+        _expectFillRevert(IAavePositionProtector.UnexpectedTokenMovement.selector);
     }
 
     function _quote(bytes32 appData) internal view returns (GPv2Order.Data memory order, bytes memory signature) {
         AavePositionProtection.Quote memory quote =
-            AavePositionProtection.Quote(token0, token1, 50, 50, appData, type(uint32).max);
+            AavePositionProtection.Quote(token0, token1, SELL_LIMIT, BUY_AMOUNT, appData, ORDER_VALID_TO);
         return registry.getTradeableOrderWithSignature(
             address(protector),
-            IConditionalOrder.ConditionalOrderParams(handler, 0, ""),
+            IConditionalOrder.ConditionalOrderParams(HANDLER, 0, ""),
             abi.encode(quote),
             new bytes32[](0)
         );
@@ -337,7 +492,8 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
     function _trade(bytes32 appData) internal view returns (GPv2Trade.Data memory trade) {
         (GPv2Order.Data memory order, bytes memory signature) = _quote(appData);
-        trade.buyTokenIndex = 1;
+
+        trade.buyTokenIndex = DEBT_TOKEN_INDEX;
         trade.receiver = order.receiver;
         trade.sellAmount = order.sellAmount;
         trade.buyAmount = order.buyAmount;
@@ -347,40 +503,42 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         trade.signature = abi.encodePacked(address(protector), signature);
     }
 
-    function _assertRescueAt(uint256 startingHF) internal {
-        protector.setStartingHealthFactor(startingHF);
-        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
-        assertEq(inputs.position.healthFactor, startingHF);
-        assertTrue(inputs.needsProtection);
-        assertEq(inputs.position.collateralBalance, 100);
-        assertEq(inputs.flashLender, address(this));
+    function _singleTrade() internal view returns (GPv2Trade.Data[] memory trades) {
+        trades = new GPv2Trade.Data[](1);
+        trades[0] = _trade(DEFAULT_APP_DATA);
+    }
 
-        GPv2Trade.Data[] memory trades = new GPv2Trade.Data[](1);
-        trades[0] = _trade(0);
-        GPv2Interaction.Data[][3] memory interactions;
-        _fill(trades, interactions);
+    function _assertRescueAt(uint256 healthFactor) internal {
+        protector.setHealthFactors(healthFactor, HEALTH_FACTOR_AFTER_REPAYMENT);
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
+        GPv2Trade.Data[] memory trades = _singleTrade();
+
+        assertEq(inputs.position.healthFactor, healthFactor);
+        assertTrue(inputs.needsProtection);
+        assertEq(inputs.position.collateralBalance, INITIAL_COLLATERAL);
+
+        _fill(trades);
 
         inputs = protector.quoteInputs();
-        assertEq(inputs.position.debt, 60);
-        assertGe(inputs.position.healthFactor, inputs.config.targetHF);
+        assertEq(inputs.position.debt, INITIAL_DEBT - PRINCIPAL);
+        assertGe(inputs.position.healthFactor, TARGET_HF);
         assertFalse(inputs.needsProtection);
     }
 
-    function _assertSettlementRejects(GPv2Trade.Data[] memory trades) internal {
+    function _fill(GPv2Trade.Data[] memory trades) internal {
         GPv2Interaction.Data[][3] memory interactions;
-        vm.expectRevert(bytes("Settlement reverted"));
         _fill(trades, interactions);
-        assertEq(token0.balanceOf(borrower), 100);
     }
 
     function _fill(GPv2Trade.Data[] memory trades, GPv2Interaction.Data[][3] memory interactions) internal {
         IERC20[] memory tokens = new IERC20[](2);
-        (tokens[0], tokens[1]) = (token0, token1);
+        (tokens[0], tokens[DEBT_TOKEN_INDEX]) = (token0, token1);
         uint256[] memory prices = new uint256[](2);
-        (prices[0], prices[1]) = (2, 1);
+        (prices[0], prices[DEBT_TOKEN_INDEX]) = (COLLATERAL_CLEARING_PRICE, DEBT_CLEARING_PRICE);
         bytes memory batch = abi.encodeCall(GPv2Settlement.settle, (tokens, prices, trades, interactions));
         Loan.Data[] memory loans = new Loan.Data[](1);
-        loans[0] = Loan.Data(40, address(protector), address(this), address(token1));
+        loans[0] = Loan.Data(PRINCIPAL, address(protector), address(this), address(token1));
+
         vm.prank(solver.addr);
         router.flashLoanAndSettle(loans, batch);
     }
