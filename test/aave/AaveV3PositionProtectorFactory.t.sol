@@ -20,15 +20,13 @@ contract AaveV3PositionProtectorFactoryTest is CoWProtocol {
 
     function setUp() public override {
         super.setUp();
-        address registry = makeAddr("provider registry");
-        vm.etch(registry, hex"00"); // The constructor requires a deployed provider registry.
         deps = AaveV3PositionProtectorFactory.Dependencies({
             handler: new AavePositionProtection(),
             registry: new ComposableCoW(address(settlement)),
             settlement: CoWSettlement(address(settlement)),
             flashLender: IAaveFlashLender(makeAddr("lender")),
             router: IFlashLoanRouter(deployCode("./test/vendored/FlashLoanRouter.json", abi.encode(settlement))),
-            providerRegistry: IPoolAddressesProviderRegistry(registry)
+            providerRegistry: IPoolAddressesProviderRegistry(makeAddr("provider registry"))
         });
 
         factory = new AaveV3PositionProtectorFactory();
@@ -65,20 +63,11 @@ contract AaveV3PositionProtectorFactoryTest is CoWProtocol {
         vm.stopPrank();
     }
 
-    function test_success_factoryRetriesDeploymentOnceProviderRegistryHasCode() external {
-        address registry = makeAddr("new provider registry");
-        AaveV3PositionProtectorFactory.Dependencies memory updated = deps;
-        updated.providerRegistry = IPoolAddressesProviderRegistry(registry);
-        address predicted = factory.predict(borrower, updated);
+    function test_revertWhen_providerRegistryIsZero() external {
+        deps.providerRegistry = IPoolAddressesProviderRegistry(address(0));
 
-        vm.startPrank(borrower);
+        vm.prank(borrower);
         vm.expectRevert(bytes("Create2: Failed on deploy"));
-        factory.deploy(updated);
-        assertEq(predicted.code.length, 0);
-
-        // Once the missing registry exists, the same configuration can deploy at the original prediction.
-        vm.etch(registry, hex"00");
-        assertEq(address(factory.deploy(updated)), predicted);
-        vm.stopPrank();
+        factory.deploy(deps);
     }
 }

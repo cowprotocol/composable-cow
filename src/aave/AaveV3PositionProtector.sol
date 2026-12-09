@@ -22,24 +22,23 @@ import {ComposableCoW} from "../ComposableCoW.sol";
 import {IConditionalOrder} from "../interfaces/IConditionalOrder.sol";
 import {BaseAavePositionProtector} from "./BaseAavePositionProtector.sol";
 
-/// @notice Protects a borrower's position in a registered Aave V3 Origin Pool.
-/// @dev Supports one enabled collateral reserve, one variable-debt reserve and e-mode off.
+/// @notice Sells collateral to repay variable debt when the borrower's V3 health factor is at or below their trigger.
+/// @dev Supports Aave V3 Origin positions with one asset enabled as collateral, one borrowed asset and e-mode disabled.
 /// @author CoW Foundation
 contract AaveV3PositionProtector is BaseAavePositionProtector {
     using SafeERC20 for IERC20;
     using ReserveConfiguration for DataTypes.ReserveConfigurationMap;
 
-    // Flash loans require an active reserve with flash loans enabled and withdrawals unpaused.
+    // The lender can flash-loan the debt asset when its reserve is active, unpaused and has flash loans enabled.
     uint256 internal constant FLASH_LOAN_ALLOWED =
         ReserveConfiguration.ACTIVE_MASK | ReserveConfiguration.FLASHLOAN_ENABLED_MASK;
     uint256 internal constant FLASH_LOAN_FLAGS = FLASH_LOAN_ALLOWED | ReserveConfiguration.PAUSED_MASK;
 
-    /// @notice The oracle gave a price of zero.
+    /// @notice The Pool's oracle returned zero for the collateral or debt asset.
     error InvalidOraclePrice();
 
-    /// @notice Aave registry used to check whether a rule's Pool belongs to a registered V3 market.
-    /// @dev Its address is fixed at deployment. Registration, quotes and fills check the registry's current
-    /// provider list and require the provider to point back to the selected Pool.
+    /// @notice Aave registry this protector trusts to identify V3 markets.
+    /// @dev The registry is fixed at deployment. Each registered provider identifies its market's current Pool.
     IPoolAddressesProviderRegistry internal immutable PROVIDER_REGISTRY;
 
     constructor(
@@ -51,20 +50,19 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         address borrower_,
         IPoolAddressesProviderRegistry providerRegistry_
     ) BaseAavePositionProtector(handler_, registry, settlement_, flashLender_, router_, borrower_) {
-        // A registered Pool must be verifiable against a deployed provider registry.
-        require(address(providerRegistry_).code.length != 0, InvalidDeployment());
+        require(address(providerRegistry_) != address(0), InvalidDeployment());
 
         PROVIDER_REGISTRY = providerRegistry_;
     }
 
-    /// @notice Saves the borrower's rule, including before they supply collateral or approve aTokens.
-    /// @param settings Pool, underlying tokens and sale limits selected by the borrower.
+    /// @notice Sets the borrower's protection rule. The borrower can supply collateral and approve its aTokens later.
+    /// @param settings The Pool, collateral and debt assets, health factor limits, price discount and expiry.
     function registerProtection(PositionProtectionConfig calldata settings) external onlyBorrower whenIdle {
-        // Only accept the Pool currently registered for this market.
+        // A registered Aave market must identify this Pool as its own.
         IPool pool = IPool(settings.market);
-        require(_canonicalPool(pool), UnsupportedPosition());
+        require(_isRegisteredPool(pool), UnsupportedPosition());
 
-        // The Pool must issue aTokens for the collateral and variable debt tokens for the debt asset.
+        // Both assets must be listed. We use the aToken to withdraw collateral and the variable debt token to read debt.
         address aToken = pool.getReserveAToken(address(settings.collateralToken));
         address variableDebtToken = pool.getReserveVariableDebtToken(address(settings.debtToken));
         require(aToken != address(0) && variableDebtToken != address(0), UnsupportedPosition());
@@ -77,7 +75,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         IERC20 debt = config.debtToken;
         IPool pool = IPool(config.market);
 
-        // Let the Pool pull this repayment for the borrower's variable debt, then clear its approval.
+        // Aave V3 Origin only accepts VARIABLE for repayments. Clear any approval left if the Pool takes less.
         debt.forceApprove(address(pool), repayment);
         pool.repay(address(debt), repayment, uint256(DataTypes.InterestRateMode.VARIABLE), BORROWER);
         debt.forceApprove(address(pool), 0);
@@ -93,23 +91,23 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         address collateralAsset = address(config.collateralToken);
         IERC20 aToken = IERC20(pool.getReserveAToken(collateralAsset));
 
-        // Snapshot the approval to compare it with the rounded aToken debit after the transfer.
+        // A transfer uses up allowance, so read the borrower's limit before moving any aTokens.
         uint256 allowance = aToken.allowance(BORROWER, address(this));
 
-        // Keep the borrower's asset balance and the Protector's scaled shares for the checks after redemption.
+        // Track what the borrower spends in aTokens and how many shares the protector already holds.
         uint256 beforeAssets = _balance(aToken, BORROWER);
         IScaledBalanceToken shares = IScaledBalanceToken(address(aToken));
         uint256 sharesBefore = shares.scaledBalanceOf(address(this));
 
-        // Redeem the approved aTokens for the underlying collateral.
+        // Take the borrower's aTokens and exchange them for the collateral the order will sell.
         aToken.safeTransferFrom(BORROWER, address(this), amount);
         uint256 received = pool.withdraw(collateralAsset, amount, address(this));
 
-        // Share rounding can debit more than the requested amount. Check the actual cost against the approval.
+        // Aave rounds up the shares transferred, so the borrower's balance can fall by more than the requested amount.
         spent = beforeAssets - _balance(aToken, BORROWER);
         require(spent <= allowance, InsufficientCollateralAllowance());
 
-        // The Pool must pay the full amount and burn exactly the scaled shares the Protector received.
+        // The Pool must return the requested collateral and leave the protector with its original share balance.
         require(received == amount && shares.scaledBalanceOf(address(this)) == sharesBefore, UnexpectedTokenMovement());
     }
 
@@ -124,18 +122,18 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         IERC20 aToken = IERC20(pool.getReserveAToken(address(collateral)));
         uint256 suppliedBefore = _balance(aToken, BORROWER);
 
-        // A refund that buys zero scaled shares goes straight to the borrower's wallet.
+        // Put unsold collateral back into Aave if the deposit would mint at least one aToken share.
         uint256 income = pool.getReserveNormalizedIncome(address(collateral));
         if (TokenMath.getATokenMintScaledAmount(amount, income) != 0) {
-            // Approve only the unsold collateral for deposit on behalf of the borrower.
+            // Limit the Pool's approval to the amount being returned.
             collateral.forceApprove(address(pool), amount);
 
             try pool.supply(address(collateral), amount, BORROWER, 0) {
-                // Clear the approval and credit the value of the aTokens actually minted.
+                // Count the aTokens the borrower gained, capped at the deposit amount in case Aave rounds up.
                 collateral.forceApprove(address(pool), 0);
                 return Math.min(_balance(aToken, BORROWER) - suppliedBefore, amount);
             } catch (bytes memory reason) {
-                // Only a full supply cap permits a wallet refund after a failed deposit.
+                // If this deposit would exceed the supply cap, refund the wallet below. Otherwise return Aave's error.
                 if (bytes4(reason) != Errors.SupplyCapExceeded.selector) {
                     assembly ("memory-safe") {
                         revert(add(reason, 32), mload(reason))
@@ -146,29 +144,29 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
             }
         }
 
-        // The Pool could not take the refund. Send it to the borrower's wallet instead.
+        // Return the unsold collateral to the borrower's wallet when it cannot go back into Aave.
         uint256 beforeRefund = _balance(collateral, BORROWER);
         collateral.safeTransfer(BORROWER, amount);
 
-        // A wallet refund must deliver the full amount and leave the supplied balance untouched.
+        // Check that the wallet received every token and the borrower's Aave balance stayed the same.
         refunded = _balance(collateral, BORROWER) - beforeRefund;
         require(refunded == amount && _balance(aToken, BORROWER) == suppliedBefore, UnexpectedTokenMovement());
     }
 
     /// @inheritdoc BaseAavePositionProtector
     function _position(PositionProtectionConfig memory config) internal view override returns (Position memory p) {
-        // A rule can outlive its Pool's registry entry. A replaced or deregistered Pool cannot fund a fill.
+        // Aave can replace the Pool or remove its provider after the borrower registers a rule.
         IPool pool = IPool(config.market);
-        if (!_canonicalPool(pool)) {
-            // An unavailable Pool has no reportable health factor. Zero can mean a real position in distress.
+        if (!_isRegisteredPool(pool)) {
+            // Keep the rule above its trigger. A health factor of zero would trigger protection.
             p.healthFactor = type(uint256).max;
             return p;
         }
 
-        // Report account health even when the selected reserves cannot fund an order.
+        // Return the borrower's health factor even if the checks below rule out a sale.
         p.healthFactor = _healthFactor(config.market);
 
-        // Repayment needs a listed, active and unpaused variable debt reserve. Frozen debt can still be repaid.
+        // Aave accepts repayments on a frozen debt reserve as long as it is listed, active and unpaused.
         address debtAsset = address(config.debtToken);
         DataTypes.ReserveDataLegacy memory debtReserve = pool.getReserveData(debtAsset);
         if (
@@ -178,11 +176,11 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
             return p;
         }
 
-        // Without outstanding debt there is nothing for this rule to repay.
+        // Skip the sale if the borrower owes nothing in the selected asset.
         uint256 debt = _balance(IERC20(debtReserve.variableDebtTokenAddress), BORROWER);
         if (debt == 0) return p;
 
-        // Collateral must have aTokens and allow both withdrawal and resupply.
+        // A fill withdraws collateral and can deposit the unsold amount back. A frozen reserve blocks that deposit.
         address collateralAsset = address(config.collateralToken);
         DataTypes.ReserveDataLegacy memory collateral = pool.getReserveData(collateralAsset);
         if (
@@ -190,14 +188,14 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
                 || collateral.configuration.getPaused() || collateral.configuration.getFrozen()
         ) return p;
 
-        // Quote only when the selected assets are the borrower's sole enabled collateral and debt.
-        // Other reserves also affect account health, and e-mode can change the liquidation threshold used for sizing.
-        // Aave uses two bits per reserve, with borrowing first and collateral second.
+        // The quote uses only these two assets and the collateral reserve's standard liquidation threshold.
+        // Aave stores borrowing in bit 2 * id and collateral in the next bit. Match both bits exactly to exclude
+        // other assets, and exclude e-mode because it can change the threshold.
         uint256 selectedPair =
             (uint256(1) << (2 * uint256(debtReserve.id))) | (uint256(2) << (2 * uint256(collateral.id)));
         if (pool.getUserConfiguration(BORROWER).data != selectedPair || pool.getUserEMode(BORROWER) != 0) return p;
 
-        // The flash loan may come from a different Pool than the borrower's position.
+        // Check the debt reserve's flash loan flags on the lender. Reuse the Pool's flags if it is also the lender.
         uint256 flags = address(pool) == address(FLASH_LENDER)
             ? debtReserve.configuration.data
             : FLASH_LENDER.getConfiguration(debtAsset);
@@ -208,10 +206,10 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         p.debt = debt;
         p.allowance = aToken.allowance(BORROWER, address(this));
 
-        // Expose collateral for sale only while protection is needed and the borrower permits a withdrawal.
+        // The sale needs an aToken approval and a health factor at or below the borrower's trigger.
         if (p.allowance == 0 || !_isInTriggerRange(p.healthFactor, config.triggerHF)) return p;
 
-        // Size the sale from the aToken balance and leave room for one share of rounding.
+        // Allow for the cost of one extra share when quoting how much collateral the borrower can sell.
         p.collateralBalance = _balance(aToken, BORROWER);
         p.collateralDebitBuffer = Math.ceilDiv(pool.getReserveNormalizedIncome(collateralAsset), WadRayMath.RAY);
     }
@@ -238,21 +236,21 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         address collateralAsset = address(config.collateralToken);
         address debtAsset = address(config.debtToken);
 
-        // Read both whole-token prices from the same Pool oracle.
+        // The oracle prices one whole token of each asset in the Pool's common pricing unit.
         collateralPrice = oracle.getAssetPrice(collateralAsset);
         debtPrice = oracle.getAssetPrice(debtAsset);
 
-        // The settlement price floor needs a positive price for each asset.
+        // A zero price for either asset makes the minimum sale price unusable.
         if (collateralPrice == 0 || debtPrice == 0) revert InvalidOraclePrice();
 
-        // Convert whole-token prices to settlement units using the decimals configured for each reserve.
+        // The order uses token base units, so it also needs the decimal places for each asset.
         collateralDecimals = uint8(pool.getConfiguration(collateralAsset).getDecimals());
         debtDecimals = uint8(pool.getConfiguration(debtAsset).getDecimals());
     }
 
-    /// @dev A registered provider must still point to this Pool.
-    function _canonicalPool(IPool pool) internal view returns (bool) {
-        // Only a deployed Pool can identify its address provider.
+    /// @dev Checks that the Pool's provider is in the registry and currently names this Pool.
+    function _isRegisteredPool(IPool pool) internal view returns (bool) {
+        // Skip the provider lookup if the borrower supplied an address without code.
         if (address(pool).code.length == 0) return false;
 
         IPoolAddressesProvider provider = pool.ADDRESSES_PROVIDER();
