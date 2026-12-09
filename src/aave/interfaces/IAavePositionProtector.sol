@@ -129,6 +129,10 @@ interface IAavePositionProtector {
     function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData)
         external;
 
+    /// @notice Checks whether the borrower has a current rule.
+    /// @return True if the rule is registered and has not expired.
+    function isProtectionActive() external view returns (bool);
+
     /// @notice Reports whether the handler can build an order for this borrower.
     function isOrderEligible() external view returns (bool);
 }
