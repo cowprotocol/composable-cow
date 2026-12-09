@@ -150,59 +150,23 @@ For a TWAP with `t0 == 0`, calling `createWithContext` again can change the star
 
 ## Aave position protection
 
-A Protector belongs to one borrower. It sells approved collateral through CoW to repay Aave debt when the borrower's health factor reaches their trigger. This V4 example follows a borrower who supplies WETH and owes USDC.
+Each Protector owns a standing CoW order for one borrower. The borrower can register before borrowing or granting a withdrawal allowance.
 
-### Set up protection
-
-1. The borrower chooses the Spoke, collateral, debt, trigger and target health factors, maximum oracle price discount, and optional expiry. In this example, protection starts at 1.20, aims for 1.60, and allows a 3% discount.
-2. The borrower enables Giver and Taker as position managers on the Spoke.
-3. The borrower gives the Protector a WETH withdrawal allowance through Taker. This can also happen after registration.
-4. The borrower calls `registerProtection` on their Protector. The borrower can register before taking on debt.
-   1. The Protector saves the config.
-   2. The Protector registers a standing order with ComposableCoW using the `AavePositionProtection` handler.
-
-### From the trigger to the auction
-
-With 1 WETH supplied, 1,500 USDC owed, and an 80% collateral factor, a drop from 2,500 to 2,230 USDC per WETH takes the health factor from 1.33 to 1.19. Protection can also run at or below 1, when liquidation is possible.
-
-1. The Watchtower reads `quoteInputs()` to see whether the position needs protection and how much collateral it can sell.
-2. The Watchtower prices a buy order for enough USDC to cover the proposed flash loan and its fee.
-3. The Watchtower asks ComposableCoW for the order and its signature.
+1. The borrower registers the market, token pair, trigger and target health factors, maximum oracle price discount, and optional expiry.
+   1. The Protector registers the standing order with ComposableCoW.
+2. The Watchtower reads `quoteInputs()` to check the trigger and available collateral. Rescue is possible even below a health factor of 1.
+3. The Watchtower prices a full buy order for the flash loan principal and fee.
+4. The Watchtower asks ComposableCoW for the order.
    1. The handler checks eligibility with the Protector.
-   2. The handler builds a full buy order with the Protector as receiver.
-   3. ComposableCoW returns the order and signature to the Watchtower.
-4. The Watchtower submits the order to the CoW order book. Its app data names the Protector, flash lender, loan token, and principal.
-5. A solver includes the order in a batch and sends the batch to the CoW Flash Loan Router.
+   2. ComposableCoW returns the buy order and its signature.
+5. The Watchtower submits the order with the flash loan details in its app data.
+6. A solver sends the batch to the CoW Flash Loan Router.
+   1. The Protector borrows the debt token from Aave to repay the borrower's position debt.
+   2. CoW sells approved collateral to cover the loan and fee.
+   3. Aave collects repayment.
+   4. The Protector checks that the selected debt fell and the final health factor reached the target. A failed check reverts the fill.
 
-### From the flash loan to repayment
-
-1. The router asks the Protector to start the loan.
-   1. The Protector checks the caller, lender, loan token, and amount against the active config and position.
-   2. The Protector checks the trigger and whether the borrower's collateral and allowance cover the selected trade.
-   3. The Protector requests 785 USDC from the Aave V3 flash loan pool.
-2. The pool transfers 785 USDC to the Protector.
-3. The pool calls `executeOperation` on the Protector.
-   1. The Protector verifies the callback against the loan it requested.
-   2. Giver uses the 785 USDC to repay the borrower's position debt. The borrower now owes 715 USDC.
-   3. Taker withdraws the order's sell limit, 0.357 WETH, to the Protector.
-   4. The Protector approves CoW's vault relayer to pull that amount.
-   5. The Protector calls the router back to settle the batch.
-      1. The router calls CoW Settlement.
-      2. Settlement verifies the selected order's signature with the Protector.
-      3. The vault relayer pulls the WETH sold from the Protector.
-      4. The batch trades WETH for USDC.
-      5. Settlement pays the Protector 785.2355 USDC, enough to cover the loan and the example fee of 3 basis points.
-   6. The Protector clears any unused sell allowance.
-   7. The Protector returns unsold WETH to the position. If the deposit cap is full or the refund is too small for one share, it sends the WETH to the borrower's wallet.
-   8. The Protector checks the oracle price floor against the collateral spent after refunds.
-   9. The Protector sends any USDC above the loan repayment to the borrower.
-   10. The Protector approves the pool to collect the principal and fee.
-4. The pool collects 785.2355 USDC when the callback returns.
-5. The Protector confirms repayment left its starting balances intact and the pool's allowance at zero.
-6. The Protector checks that the borrower's selected debt fell.
-7. The Protector checks the final health factor against the target. In this example, 0.643 WETH backs 715 USDC of debt at a health factor of about 1.604.
-
-If a check fails, the whole fill reverts. After a successful fill, the standing order stays registered. The borrower can edit or cancel it between fills. A live order can still fill after an edit or re-registration if it meets the current config. Cancellation removes the CoW authorization. The borrower can revoke the withdrawal allowance separately.
+A fill leaves protection active. The borrower can edit or cancel between fills. An unexpired order can still fill after an edit or re-registration if it meets the current config. Cancellation removes the CoW authorization. The borrower can revoke the withdrawal allowance separately.
 
 ## Developers
 
