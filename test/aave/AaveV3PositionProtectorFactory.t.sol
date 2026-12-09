@@ -30,6 +30,8 @@ contract AaveV3PositionProtectorFactoryTest is CoWProtocol {
         });
 
         factory = new AaveV3PositionProtectorFactory();
+        assertLe(address(factory).code.length, 24_576, "V3 factory exceeds the EIP-170 code size limit");
+
         vm.prank(borrower);
         protector = factory.deploy(deps);
     }
