@@ -196,6 +196,14 @@ A fill leaves protection active. The borrower can edit or cancel between fills. 
    5. The pool collects 785.2355 USDC when the callback returns.
    6. The Protector checks its starting balances, the pool allowance, the remaining position debt, and the final health factor. Here, 0.643 WETH backs 715 USDC of debt at a health factor of about 1.604.
 
+## Aave V3 position protection
+
+1. The borrower calls `AaveV3PositionProtectorFactory.deploy(deps)` from their account.
+2. The borrower registers the V3 Core Pool and underlying token pair through `registerProtection`. The adapter supports one enabled collateral reserve and one variable debt reserve with e-mode off.
+3. The borrower approves the Protector to spend their aToken, such as aWETH. The live allowance limits what a fill can take.
+4. During a fill, the adapter repays the selected variable debt before withdrawing collateral from the Pool.
+5. The adapter resupplies unsold collateral to the Pool. If the supply cap is full or the refund is too small to mint a share, the borrower receives it in their wallet.
+
 ## Developers
 
 ### Requirements
