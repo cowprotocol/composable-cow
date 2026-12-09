@@ -26,6 +26,7 @@ import {GPv2TradeEncoder} from "../vendored/GPv2TradeEncoder.sol";
 // Only the market is simulated. The registry, router, Settlement and relayer execute their normal code.
 contract TestMarketProtector is BaseAavePositionProtector {
     uint256 internal debt = 100;
+    uint256 internal startingHF = 1.1 ether;
 
     constructor(
         IConditionalOrder handler,
@@ -44,11 +45,15 @@ contract TestMarketProtector is BaseAavePositionProtector {
         )
     {}
 
-    function registerProtection(PositionProtectionConfig calldata settings) external {
+    function setStartingHealthFactor(uint256 hf) external {
+        startingHF = hf;
+    }
+
+    function registerProtection(PositionProtectionConfig calldata settings) external onlyBorrower whenIdle {
         _registerProtection(settings);
     }
 
-    function _position(PositionProtectionConfig storage settings) internal view override returns (Position memory p) {
+    function _position(PositionProtectionConfig memory settings) internal view override returns (Position memory p) {
         p.debt = debt;
         p.healthFactor = _healthFactor(settings.market);
         p.allowance = settings.collateralToken.allowance(BORROWER, address(this));
@@ -57,15 +62,15 @@ contract TestMarketProtector is BaseAavePositionProtector {
         }
     }
 
-    function _debtBalance(PositionProtectionConfig storage) internal view override returns (uint256) {
+    function _debtBalance(PositionProtectionConfig memory) internal view override returns (uint256) {
         return debt;
     }
 
     function _healthFactor(address) internal view override returns (uint256) {
-        return debt == 100 ? 1.1 ether : 2 ether;
+        return debt == 100 ? startingHF : 2 ether;
     }
 
-    function _marketPrices(PositionProtectionConfig storage)
+    function _marketPrices(PositionProtectionConfig memory)
         internal
         pure
         override
@@ -74,12 +79,12 @@ contract TestMarketProtector is BaseAavePositionProtector {
         return (1, 1, 18, 18);
     }
 
-    function _repayPositionDebt(PositionProtectionConfig storage settings, uint256 amount) internal override {
+    function _repayPositionDebt(PositionProtectionConfig memory settings, uint256 amount) internal override {
         debt -= amount;
         require(settings.debtToken.transfer(address(FLASH_LENDER), amount));
     }
 
-    function _withdrawCollateral(PositionProtectionConfig storage settings, uint256 amount)
+    function _withdrawCollateral(PositionProtectionConfig memory settings, uint256 amount)
         internal
         override
         returns (uint256)
@@ -88,7 +93,7 @@ contract TestMarketProtector is BaseAavePositionProtector {
         return amount;
     }
 
-    function _refundUnusedCollateral(PositionProtectionConfig storage settings, uint256 amount)
+    function _refundUnusedCollateral(PositionProtectionConfig memory settings, uint256 amount)
         internal
         override
         returns (uint256)
@@ -138,7 +143,8 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
     function test_quoteNeedsProtectionEvenWhenMarketCannotQuote() public {
         IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
-        assertTrue(inputs.needsProtection && inputs.canQuote);
+        assertTrue(inputs.needsProtection);
+        assertEq(inputs.position.collateralBalance, 100);
         assertEq(inputs.flashLoanFeeBps, FLASHLOAN_PREMIUM_TOTAL);
 
         // The collateral and health factor stay the same when the borrower revokes approval.
@@ -146,7 +152,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         token0.approve(address(protector), 0);
         inputs = protector.quoteInputs();
         assertTrue(inputs.needsProtection);
-        assertFalse(inputs.canQuote);
+        assertEq(inputs.position.collateralBalance, 0);
         assertEq(inputs.flashLender, address(0));
 
         inputs.config.triggerHF = 1.05 ether;
@@ -155,7 +161,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         inputs = protector.quoteInputs();
         assertEq(inputs.config.market, address(this));
         assertFalse(inputs.needsProtection);
-        assertFalse(inputs.canQuote);
+        assertEq(inputs.position.collateralBalance, 0);
     }
 
     function test_registrationRejectsAnEmptyMarket() public {
@@ -228,6 +234,14 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         assertEq(token1.allowance(address(protector), address(this)), 0);
     }
 
+    function test_rescueAtLiquidationThreshold() public {
+        _assertRescueAt(1 ether);
+    }
+
+    function test_rescueBelowLiquidationThreshold() public {
+        _assertRescueAt(0.99 ether);
+    }
+
     function test_missedHealthTargetRollsBackTheWholeFill() public {
         IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
         settings.targetHF = 2.1 ether;
@@ -246,6 +260,23 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         assertEq(token1.balanceOf(borrower), 0);
         assertEq(token1.balanceOf(address(this)), 100);
         assertEq(token1.balanceOf(address(settlement)), 100);
+    }
+
+    function test_registrationStaysLockedDuringSettlement() public {
+        GPv2Trade.Data[] memory trades = new GPv2Trade.Data[](1);
+        trades[0] = _trade(0);
+        GPv2Interaction.Data[][3] memory interactions;
+        interactions[0] = new GPv2Interaction.Data[](1);
+        interactions[0][0] = GPv2Interaction.Data(
+            address(this), 0, abi.encodeCall(this.checkRegistrationLocked, (protector.quoteInputs().config))
+        );
+        _fill(trades, interactions);
+    }
+
+    function checkRegistrationLocked(IAavePositionProtector.PositionProtectionConfig calldata settings) external {
+        vm.prank(borrower);
+        vm.expectRevert(IAavePositionProtector.InvalidRule.selector);
+        protector.registerProtection(settings);
     }
 
     function test_idlePreviewAcceptsTheRegisteredOrderButSettlementNeedsTheLoan() public {
@@ -314,6 +345,25 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         trade.appData = order.appData;
         trade.flags = GPv2TradeEncoder.encodeFlags(order, GPv2Signing.Scheme.Eip1271);
         trade.signature = abi.encodePacked(address(protector), signature);
+    }
+
+    function _assertRescueAt(uint256 startingHF) internal {
+        protector.setStartingHealthFactor(startingHF);
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
+        assertEq(inputs.position.healthFactor, startingHF);
+        assertTrue(inputs.needsProtection);
+        assertEq(inputs.position.collateralBalance, 100);
+        assertEq(inputs.flashLender, address(this));
+
+        GPv2Trade.Data[] memory trades = new GPv2Trade.Data[](1);
+        trades[0] = _trade(0);
+        GPv2Interaction.Data[][3] memory interactions;
+        _fill(trades, interactions);
+
+        inputs = protector.quoteInputs();
+        assertEq(inputs.position.debt, 60);
+        assertGe(inputs.position.healthFactor, inputs.config.targetHF);
+        assertFalse(inputs.needsProtection);
     }
 
     function _assertSettlementRejects(GPv2Trade.Data[] memory trades) internal {
