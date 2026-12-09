@@ -542,44 +542,17 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         }
     }
 
-    function test_success_quoteRequiresFlashLoan() external onFork {
-        address asset = address(usdc);
-        DataTypes.ReserveConfigurationMap memory original = pool.getConfiguration(asset);
-        assertGt(protector.quoteInputs().position.collateralBalance, 0);
-
-        // The position Pool is also the lender, so quote eligibility reads the flags from its debt reserve.
-        DataTypes.ReserveConfigurationMap memory reserve = original;
+    function test_revertWhen_FlashloanDisabled_lenderRejectsEligibleFill() external onFork {
+        DataTypes.ReserveConfigurationMap memory reserve = pool.getConfiguration(address(usdc));
         ReserveConfiguration.setFlashLoanEnabled(reserve, false);
         vm.prank(pool.ADDRESSES_PROVIDER().getPoolConfigurator());
-        pool.setConfiguration(asset, reserve);
-        assertEq(protector.quoteInputs().position.collateralBalance, 0);
-    }
+        pool.setConfiguration(address(usdc), reserve);
 
-    function test_success_quoteChecksSeparateFlashLender() external onFork {
-        // Use the same real position and give the Protector a different flash lender.
-        address lender = makeAddr("separate lender");
-        vm.etch(lender, hex"00");
-        protector = new AaveV3PositionProtector(
-            orderParams.handler,
-            REGISTRY,
-            CoWSettlement(address(SETTLEMENT)),
-            IAaveFlashLender(lender),
-            ROUTER,
-            borrower,
-            providers
-        );
-        _registerProtection(TARGET_HF, DISCOUNT_BPS);
-        vm.prank(borrower);
-        aWeth.approve(address(protector), sellLimit + 10);
+        assertTrue(protector.isOrderEligible());
+        Fill memory fill = _previewFill(sellLimit);
 
-        uint256 flags = pool.getConfiguration(address(usdc)).data;
-        bytes memory read = abi.encodeCall(IAaveFlashLender.getConfiguration, (address(usdc)));
-        vm.mockCall(lender, read, abi.encode(flags & ~ReserveConfiguration.FLASHLOAN_ENABLED_MASK));
-        assertEq(protector.quoteInputs().position.collateralBalance, 0);
-
-        vm.mockCall(lender, read, abi.encode(flags));
-        vm.mockCall(lender, abi.encodeCall(IAaveFlashLender.FLASHLOAN_PREMIUM_TOTAL, ()), abi.encode(uint128(5)));
-        assertEq(protector.quoteInputs().flashLender, lender);
+        vm.expectRevert(Errors.FlashloanDisabled.selector);
+        _settle(fill);
     }
 
     function test_revertWhen_InvalidOraclePrice_eitherTokenHasNoPrice() external onFork {

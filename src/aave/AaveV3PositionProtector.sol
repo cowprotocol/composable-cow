@@ -29,11 +29,6 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     using SafeERC20 for IERC20;
     using ReserveConfiguration for DataTypes.ReserveConfigurationMap;
 
-    // The lender can flash-loan the debt asset when its reserve is active, unpaused and has flash loans enabled.
-    uint256 internal constant FLASH_LOAN_ALLOWED =
-        ReserveConfiguration.ACTIVE_MASK | ReserveConfiguration.FLASHLOAN_ENABLED_MASK;
-    uint256 internal constant FLASH_LOAN_FLAGS = FLASH_LOAN_ALLOWED | ReserveConfiguration.PAUSED_MASK;
-
     /// @notice The Pool's oracle returned zero for the collateral or debt asset.
     error InvalidOraclePrice();
 
@@ -194,12 +189,6 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         uint256 selectedPair =
             (uint256(1) << (2 * uint256(debtReserve.id))) | (uint256(2) << (2 * uint256(collateral.id)));
         if (pool.getUserConfiguration(BORROWER).data != selectedPair || pool.getUserEMode(BORROWER) != 0) return p;
-
-        // Check the debt reserve's flash loan flags on the lender. Reuse the Pool's flags if it is also the lender.
-        uint256 flags = address(pool) == address(FLASH_LENDER)
-            ? debtReserve.configuration.data
-            : FLASH_LENDER.getConfiguration(debtAsset);
-        if ((flags & FLASH_LOAN_FLAGS) != FLASH_LOAN_ALLOWED) return p;
 
         IERC20 aToken = IERC20(collateral.aTokenAddress);
         p.collateralFactorBps = uint16(collateral.configuration.getLiquidationThreshold());
