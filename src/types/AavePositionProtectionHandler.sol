@@ -3,6 +3,7 @@ pragma solidity ^0.8.30;
 
 import {IAavePositionProtector} from "../aave/interfaces/IAavePositionProtector.sol";
 import {GPv2Order} from "cowprotocol/contracts/libraries/GPv2Order.sol";
+
 import {IERC20} from "cowprotocol/contracts/interfaces/IERC20.sol";
 
 import {BaseConditionalOrder} from "../BaseConditionalOrder.sol";
@@ -10,8 +11,15 @@ import {IConditionalOrder, IConditionalOrderGenerator} from "../interfaces/ICond
 
 /// @notice Builds a full-fill buy order for the debt token needed to repay a flash loan.
 /// @author CoW Foundation
-contract AavePositionProtection is BaseConditionalOrder {
+contract AavePositionProtectionHandler is BaseConditionalOrder {
+    error InvalidOrderLength();
+    error ZeroSellToken();
+    error ZeroBuyToken();
+    error IdenticalTokens();
+    error ZeroSellAmount();
+    error ZeroBuyAmount();
     /// @notice The amounts, order metadata, and expiry supplied with a repayment quote.
+
     struct Quote {
         /// @notice Collateral token the Protector may sell.
         IERC20 sellToken;
@@ -34,21 +42,23 @@ contract AavePositionProtection is BaseConditionalOrder {
         override
         returns (GPv2Order.Data memory order)
     {
-        // Watchtower must supply a quote.
+        // Watchtower must supply an encoded quote.
         if (offchainInput.length == 0) revert IConditionalOrder.PollTryNextBlock("repayment quote required");
 
+        // Quote has six static ABI words.
+        require(offchainInput.length == 6 * 32, InvalidOrderLength());
         Quote memory quote = abi.decode(offchainInput, (Quote));
-        require(
-            address(quote.sellToken) != address(0) && address(quote.buyToken) != address(0)
-                && quote.sellToken != quote.buyToken && quote.sellAmount != 0 && quote.buyAmount != 0,
-            IConditionalOrder.OrderNotValid("invalid repayment quote")
-        );
+        require(address(quote.sellToken) != address(0), ZeroSellToken());
+        require(address(quote.buyToken) != address(0), ZeroBuyToken());
+        require(quote.sellToken != quote.buyToken, IdenticalTokens());
+        require(quote.sellAmount != 0, ZeroSellAmount());
+        require(quote.buyAmount != 0, ZeroBuyAmount());
 
         // The Protector registered this order with ComposableCoW, so it is the order owner.
         require(
-            IAavePositionProtector(owner).isOrderEligible(), IConditionalOrder.PollTryNextBlock("position ineligible")
+            IAavePositionProtector(owner).isProtectionNeeded(),
+            IConditionalOrder.PollTryNextBlock("position ineligible")
         );
-
         order = GPv2Order.Data({
             sellToken: quote.sellToken,
             buyToken: quote.buyToken,
