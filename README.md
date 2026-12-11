@@ -166,7 +166,11 @@ Each Protector owns a standing CoW order for one borrower. The borrower can regi
    3. Aave collects repayment.
    4. The Protector checks that the selected debt fell and the final health factor reached the target. A failed check reverts the fill.
 
-A fill leaves protection active. The borrower can edit or cancel between fills. An unexpired order can still fill after an edit or re-registration if it meets the current config. Cancellation removes the CoW authorization. The borrower can revoke the withdrawal allowance separately.
+A fill leaves protection active. The borrower can edit or cancel between fills. An unexpired full order can still fill after an edit or re-registration if it meets the current config. Cancellation removes the CoW authorization. The borrower can revoke the withdrawal allowance separately.
+
+Protectors deployed with `AavePartialPositionProtection` use a partially fillable BUY. The signed order fixes the total debt-token purchase and the fee-inclusive collateral limit. Each solver supplies a loan for its piece, sized so the proceeds cover the principal and the live lender premium. The first fill must meet the trigger. Each later fill uses the same UID and registration, reduces the selected debt, and improves the whole-account health factor after lender repayment. The final fill must reach the target. Reaching the target early invalidates the remaining amount in Settlement.
+
+Even a nearly complete order can expire below target. Editing or cancelling the rule retires its partial orders. Watchtower can quote a new UID when the current position meets the trigger again.
 
 ## Aave V4 position protection
 

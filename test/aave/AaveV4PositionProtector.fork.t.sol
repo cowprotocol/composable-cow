@@ -69,6 +69,10 @@ contract AaveV4PositionProtectorForkTest is Test {
     IConditionalOrder.ConditionalOrderParams internal orderParams;
     AaveV4PositionProtector internal protector;
 
+    function _newHandler() internal virtual returns (IConditionalOrder) {
+        return new AavePositionProtection();
+    }
+
     modifier onFork() {
         vm.skip(!forkEnabled);
         _;
@@ -84,7 +88,7 @@ contract AaveV4PositionProtectorForkTest is Test {
         forkEnabled = true;
 
         borrower = makeAddr("debt-first V4 borrower");
-        AavePositionProtection handler = new AavePositionProtection();
+        IConditionalOrder handler = _newHandler();
         orderParams = IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), "");
         protector = new AaveV4PositionProtector(
             handler, REGISTRY, CoWSettlement(address(SETTLEMENT)), LENDER, ROUTER, borrower, GIVER, TAKER

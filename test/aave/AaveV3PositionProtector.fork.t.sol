@@ -64,6 +64,10 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
     uint256 internal sellLimit;
     uint256 internal spent;
 
+    function _newHandler() internal virtual returns (IConditionalOrder) {
+        return new AavePositionProtection();
+    }
+
     modifier onFork() {
         vm.skip(address(protector) == address(0));
         _;
@@ -71,7 +75,7 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
 
     function _openPosition() internal {
         borrower = makeAddr("debt-first V3 borrower");
-        AavePositionProtection handler = new AavePositionProtection();
+        IConditionalOrder handler = _newHandler();
         orderParams = IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), "");
         protector = new AaveV3PositionProtector(
             handler,

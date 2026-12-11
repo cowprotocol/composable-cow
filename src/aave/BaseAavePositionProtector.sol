@@ -13,6 +13,8 @@ import {ComposableCoW} from "../ComposableCoW.sol";
 import {ERC1271Forwarder} from "../ERC1271Forwarder.sol";
 import {IConditionalOrder} from "../interfaces/IConditionalOrder.sol";
 import {ConditionalOrdersUtilsLib} from "../types/ConditionalOrdersUtilsLib.sol";
+import {GPv2Order} from "cowprotocol/contracts/libraries/GPv2Order.sol";
+import {IERC20 as OrderToken} from "cowprotocol/contracts/interfaces/IERC20.sol";
 import {GPv2Trade} from "cowprotocol/contracts/libraries/GPv2Trade.sol";
 import {GPv2Signing} from "cowprotocol/contracts/mixins/GPv2Signing.sol";
 import {IAavePositionProtector} from "./interfaces/IAavePositionProtector.sol";
@@ -50,6 +52,56 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
     /// @inheritdoc IAavePositionProtector
     PositionProtectionConfig public override config;
+
+    struct PartialProgress {
+        uint256 filled;
+        uint256 collateralSpent;
+        bool closed;
+    }
+
+    struct Fill {
+        bytes32 digest;
+        bytes uid;
+        uint32 validTo;
+        uint256 previous;
+        uint256 buyTotal;
+        uint256 sellTotal;
+    }
+
+    /// @notice A replacement registration invalidates every previously quoted partial signature.
+    uint256 public registrationGeneration;
+    bytes32 public activePartialDigest;
+    uint32 private activePartialExpiry;
+    mapping(bytes32 digest => PartialProgress) public partialProgress;
+
+    function _retireRegistration() private {
+        if (activePartialDigest != bytes32(0)) {
+            partialProgress[activePartialDigest].closed = true;
+            SETTLEMENT.invalidateOrder(abi.encodePacked(activePartialDigest, address(this), activePartialExpiry));
+            delete activePartialDigest;
+        }
+        ++registrationGeneration;
+    }
+
+    function _hasLivePartial() internal view returns (bool) {
+        return activePartialDigest != bytes32(0) && block.timestamp < activePartialExpiry;
+    }
+
+    /// @notice A quote is valid for one registration and, after its first fill, one digest.
+    function partialOrderEligible(bytes32 digest, uint256 generation) external view returns (bool) {
+        PositionProtectionConfig memory settings = config;
+        if (
+            generation != registrationGeneration || !_isProtectionActive(settings.market, settings.expiry)
+                || partialProgress[digest].closed
+        ) return false;
+        if (activePhase == LoanPhase.Settling) return true;
+        if (activePhase != LoanPhase.Idle) return false;
+        Position memory position = _position(settings);
+        if (position.collateralBalance == 0) return false;
+        return _hasLivePartial()
+            ? digest == activePartialDigest && position.healthFactor < settings.targetHF
+            : _isInTriggerRange(position.healthFactor, settings.triggerHF);
+    }
 
     /// @notice Only the borrower can change protection.
     modifier onlyBorrower() {
@@ -90,6 +142,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
     /// @inheritdoc IAavePositionProtector
     function cancel() external override onlyBorrower whenIdle {
+        _retireRegistration();
         delete config;
         composableCoW.remove(composableCoW.hash(_orderParams()));
     }
@@ -116,12 +169,16 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         // Borrow at most what the position owes in this reserve.
         require(amount <= position.debt, InvalidLoan());
 
-        // The borrower can still be protected below the liquidation threshold.
-        require(
-            _isInTriggerRange(position.healthFactor, settings.triggerHF), IneligibleHealthFactor(position.healthFactor)
-        );
-
         GPv2Trade.Data memory trade = _validateLoanOrder(settings, callbackData);
+        Fill memory fill;
+        if (trade.flags & 2 != 0) {
+            fill = _preparePartial(settings, trade, position.healthFactor);
+        } else {
+            require(
+                !_hasLivePartial() && _isInTriggerRange(position.healthFactor, settings.triggerHF),
+                IneligibleHealthFactor(position.healthFactor)
+            );
+        }
 
         // The allowance must cover the most the order can sell.
         require(trade.sellAmount <= position.allowance, InsufficientCollateralAllowance());
@@ -131,6 +188,29 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
         activeSignatureHash = keccak256(trade.signature);
 
+        _takeLoan(settings, trade, amount, callbackData);
+
+        // The selected debt must fall even if the health factor improves.
+        require(_debtBalance(settings) < position.debt, DebtNotReduced());
+
+        // Check the target after Aave collects its loan.
+        uint256 finalHF = _healthFactor(settings.market);
+        if (fill.uid.length != 0) {
+            _finishPartial(fill, trade.buyAmount, trade.sellAmount, position.healthFactor, finalHF, settings.targetHF);
+        } else {
+            require(finalHF >= settings.targetHF, TargetHealthFactorMissed(finalHF));
+        }
+
+        emit ProtectionUsed(collateralSpent, finalHF);
+        delete activePhase;
+    }
+
+    function _takeLoan(
+        PositionProtectionConfig memory settings,
+        GPv2Trade.Data memory trade,
+        uint256 amount,
+        bytes calldata callbackData
+    ) private {
         // Save the starting balances to check after repayment.
         uint256 collateralBefore = _balance(settings.collateralToken, address(this));
         uint256 fundsBefore = _balance(settings.debtToken, address(this));
@@ -141,7 +221,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
         // Aave calls executeOperation, which clears expectedCallbackHash before using the loan.
         activePhase = LoanPhase.InLoan;
-        FLASH_LENDER.flashLoanSimple(address(this), token, amount, data, 0);
+        FLASH_LENDER.flashLoanSimple(address(this), address(settings.debtToken), amount, data, 0);
 
         // This hash stays set if Aave skips the callback.
         require(expectedCallbackHash == bytes32(0), InvalidLoan());
@@ -150,19 +230,82 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         require(
             _balance(settings.collateralToken, address(this)) == collateralBefore
                 && _balance(settings.debtToken, address(this)) == fundsBefore
-                && settings.debtToken.allowance(address(this), lender) == 0,
+                && settings.debtToken.allowance(address(this), address(FLASH_LENDER)) == 0,
             UnexpectedTokenMovement()
         );
+    }
 
-        // The selected debt must fall even if the health factor improves.
-        require(_debtBalance(settings) < position.debt, DebtNotReduced());
+    function _preparePartial(PositionProtectionConfig memory settings, GPv2Trade.Data memory trade, uint256 hf)
+        private
+        view
+        returns (Fill memory fill)
+    {
+        GPv2Order.Data memory order;
+        (order.kind, order.partiallyFillable, order.sellTokenBalance, order.buyTokenBalance,) =
+            GPv2Trade.extractFlags(trade.flags);
+        require(
+            order.kind == GPv2Order.KIND_BUY && trade.receiver == address(this) && trade.feeAmount == 0
+                && trade.executedAmount != 0 && trade.executedAmount <= trade.buyAmount,
+            InvalidLoan()
+        );
+        order.sellToken = OrderToken(address(settings.collateralToken));
+        order.buyToken = OrderToken(address(settings.debtToken));
+        order.receiver = trade.receiver;
+        order.sellAmount = trade.sellAmount;
+        order.buyAmount = trade.buyAmount;
+        order.validTo = trade.validTo;
+        order.appData = trade.appData;
+        fill.digest = GPv2Order.hash(order, SETTLEMENT.domainSeparator());
+        fill.uid = abi.encodePacked(fill.digest, address(this), trade.validTo);
+        fill.validTo = trade.validTo;
+        fill.previous = SETTLEMENT.filledAmount(fill.uid);
+        fill.buyTotal = trade.buyAmount;
+        fill.sellTotal = trade.sellAmount;
+        PartialProgress memory progress = partialProgress[fill.digest];
+        require(
+            !progress.closed && fill.previous == progress.filled
+                && fill.previous <= fill.buyTotal - trade.executedAmount,
+            InvalidLoan()
+        );
+        if (_hasLivePartial()) {
+            require(activePartialDigest == fill.digest && hf < settings.targetHF, IneligibleHealthFactor(hf));
+        } else {
+            require(fill.previous == 0 && _isInTriggerRange(hf, settings.triggerHF), IneligibleHealthFactor(hf));
+        }
+        trade.sellAmount = Math.min(
+            fill.sellTotal - progress.collateralSpent, Math.mulDiv(fill.sellTotal, trade.executedAmount, fill.buyTotal)
+        );
+        trade.buyAmount = trade.executedAmount;
+        require(trade.sellAmount != 0, InsufficientCollateralAllowance());
+    }
 
-        // Check the target after Aave collects its loan.
-        uint256 finalHF = _healthFactor(settings.market);
-        require(finalHF >= settings.targetHF, TargetHealthFactorMissed(finalHF));
-
-        emit ProtectionUsed(collateralSpent, finalHF);
-        delete activePhase;
+    function _finishPartial(
+        Fill memory fill,
+        uint256 piece,
+        uint256 sellCap,
+        uint256 beforeHF,
+        uint256 hf,
+        uint256 target
+    ) private {
+        PartialProgress storage progress = partialProgress[fill.digest];
+        uint256 filled = SETTLEMENT.filledAmount(fill.uid);
+        require(filled == fill.previous + piece, InvalidLoan());
+        require(
+            collateralSpent <= sellCap && progress.collateralSpent + collateralSpent <= fill.sellTotal,
+            InsufficientCollateralAllowance()
+        );
+        if (filled == fill.buyTotal) require(hf >= target, TargetHealthFactorMissed(hf));
+        else require(hf > beforeHF, IneligibleHealthFactor(hf));
+        progress.filled = filled;
+        progress.collateralSpent += collateralSpent;
+        if (hf >= target) {
+            progress.closed = true;
+            delete activePartialDigest;
+            if (filled < fill.buyTotal) SETTLEMENT.invalidateOrder(fill.uid);
+        } else {
+            activePartialDigest = fill.digest;
+            activePartialExpiry = fill.validTo;
+        }
     }
 
     /// @inheritdoc IAavePositionProtector
@@ -310,6 +453,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
             UnsupportedPosition()
         );
 
+        _retireRegistration();
         config = settings;
         composableCoW.create(_orderParams(), true);
     }
