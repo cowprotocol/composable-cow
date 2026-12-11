@@ -1,0 +1,15 @@
+{
+  "extends": "solhint:recommended",
+  "rules": {
+    "compiler-version": ["error", "^0.8"],
+    "import-path-check": "off",
+    "func-name-mixedcase": "off",
+    "func-visibility": ["warn", {"ignoreConstructors": true}],
+    "function-max-lines": ["warn", 110],
+    "gas-custom-errors": "off",
+    "gas-small-strings": "off",
+    "gas-strict-inequalities": "off",
+    "one-contract-per-file": "off",
+    "use-natspec": "off"
+  }
+}

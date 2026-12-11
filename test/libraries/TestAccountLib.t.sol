@@ -9,7 +9,7 @@ struct TestAccount {
 }
 
 library TestAccountLib {
-    Vm constant VM = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Vm internal constant VM = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
 
     /// @dev Creates a new TestAccount with the provided user name.
     ///      Logic borrows from `StdCheats.sol`.
@@ -36,8 +36,8 @@ library TestAccountLib {
     /// @param accounts The array of TestAccounts to sort.
     /// @return The sorted array of TestAccounts.
     function sortAccounts(TestAccount[] memory accounts) internal pure returns (TestAccount[] memory) {
-        for (uint256 i = 0; i < accounts.length; i++) {
-            for (uint256 j = i + 1; j < accounts.length; j++) {
+        for (uint256 i = 0; i < accounts.length; ++i) {
+            for (uint256 j = i + 1; j < accounts.length; ++j) {
                 if (accounts[i].addr > accounts[j].addr) {
                     TestAccount memory tmp = accounts[i];
                     accounts[i] = accounts[j];

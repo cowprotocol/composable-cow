@@ -5,11 +5,21 @@ import {GPv2Order} from "cowprotocol/contracts/libraries/GPv2Order.sol";
 import {IERC165} from "safe/interfaces/IERC165.sol";
 
 /**
+ * @notice Verifies discrete orders against an owner's conditional order.
  * @title Conditional Order Interface
  * @author CoW Protocol Developers + mfw78 <mfw78@rndlabs.xyz>
  */
 interface IConditionalOrder {
-    
+    /**
+     * @dev This struct is used to uniquely identify a conditional order for an owner.
+     *      H(handler || salt || staticInput) **MUST** be unique for an owner.
+     */
+    struct ConditionalOrderParams {
+        IConditionalOrder handler;
+        bytes32 salt;
+        bytes staticInput;
+    }
+
     /// @dev This error is returned by the `getTradeableOrder` function if the order condition is not met.
     ///      A parameter of `string` type is included to allow the caller to specify the reason for the failure.
     error OrderNotValid(string);
@@ -25,17 +35,7 @@ interface IConditionalOrder {
     error PollNever(string reason);
 
     /**
-     * @dev This struct is used to uniquely identify a conditional order for an owner.
-     *      H(handler || salt || staticInput) **MUST** be unique for an owner.
-     */
-    struct ConditionalOrderParams {
-        IConditionalOrder handler;
-        bytes32 salt;
-        bytes staticInput;
-    }
-
-    /**
-     * Verify if a given discrete order is valid.
+     * @notice Verify if a given discrete order is valid.
      * @dev Used in combination with `isValidSafeSignature` to verify that the order is signed by the Safe.
      *      **MUST** revert if the order condition is not met.
      * @dev The `order` parameter is ignored / not validated by the `IConditionalOrderGenerator` implementation.
@@ -63,19 +63,20 @@ interface IConditionalOrder {
 }
 
 /**
+ * @notice Generates tradeable orders when their conditions are met.
  * @title Conditional Order Generator Interface
  * @author mfw78 <mfw78@rndlabs.xyz>
  */
 interface IConditionalOrderGenerator is IConditionalOrder, IERC165 {
     /**
-     * @dev This event is emitted when a new conditional order is created.
+     * @notice This event is emitted when a new conditional order is created.
      * @param owner the address that has created the conditional order
      * @param params the address / salt / data of the conditional order
      */
     event ConditionalOrderCreated(address indexed owner, IConditionalOrder.ConditionalOrderParams params);
 
     /**
-     * @dev Get a tradeable order that can be posted to the CoW Protocol API and would pass signature validation.
+     * @notice Get a tradeable order that can be posted to the CoW Protocol API and would pass signature validation.
      *      **MUST** revert if the order condition is not met.
      * @param owner the contract who is the owner of the order
      * @param sender the `msg.sender` of the parent `isValidSignature` call

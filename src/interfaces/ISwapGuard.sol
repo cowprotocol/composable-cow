@@ -7,6 +7,7 @@ import {IConditionalOrder, GPv2Order} from "./IConditionalOrder.sol";
 
 /**
  * @title SwapGuard Interface - Restrict CoW Protocol settlement for an account using `ComposableCoW`.
+ * @notice Checks whether an account permits settlement of a proposed order.
  * @author mfw78 <mfw78@rndlabs.xyz>
  */
 interface ISwapGuard is IERC165 {

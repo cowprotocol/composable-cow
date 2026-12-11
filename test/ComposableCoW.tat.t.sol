@@ -16,7 +16,7 @@ contract ComposableCoWTatTest is BaseComposableCoWTest {
     using ComposableCoWLib for IConditionalOrder.ConditionalOrderParams[];
     using SafeLib for Safe;
 
-    TradeAboveThreshold tat;
+    TradeAboveThreshold internal tat;
 
     function setUp() public virtual override(BaseComposableCoWTest) {
         super.setUp();

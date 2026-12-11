@@ -26,24 +26,37 @@ import {PerpetualStableSwap} from "../src/types/PerpetualStableSwap.sol";
 import {TradeAboveThreshold} from "../src/types/TradeAboveThreshold.sol";
 import {ComposableCowPoller, ICowShedFactory} from "../src/ComposableCowPoller.sol";
 
+/// @title Local Anvil deployment
+/// @author mfw78
+/// @notice Deploys the CoW Protocol, Safe and ComposableCoW contracts for local testing.
 contract DeployAnvilStack is Script {
     // --- constants
-    uint256 constant PAUSE_WINDOW_DURATION = 7776000;
-    uint256 constant BUFFER_PERIOD_DURATION = 2592000;
+    uint256 internal constant PAUSE_WINDOW_DURATION = 7776000;
+    uint256 internal constant BUFFER_PERIOD_DURATION = 2592000;
 
     // --- cow protocol contract stack
+    /// @notice Vault address supplied to the local settlement contract.
     IVault public vault;
+    /// @notice Settlement contract deployed for the local solver.
     GPv2Settlement public settlement;
+    /// @notice Relayer authorized to spend tokens on behalf of settlement.
     address public relayer;
 
     // --- safe contract stack
+    /// @notice Safe implementation used by the local proxies.
     Safe public singleton;
+    /// @notice Factory that creates the local Safe proxy.
     SafeProxyFactory public factory;
+    /// @notice Standard Safe compatibility fallback handler.
     CompatibilityFallbackHandler public handler;
+    /// @notice Extensible fallback handler installed on the local Safe.
     ExtensibleFallbackHandler public eHandler;
+    /// @notice MultiSend library for batching Safe calls.
     MultiSend public multisend;
+    /// @notice Safe library for signing messages.
     SignMessageLib public signMessageLib;
 
+    /// @notice Broadcast the deployment and print the Safe, poller and mock factory addresses.
     function run() external {
         uint256 deployerPrivateKey = vm.envUint("PRIVATE_KEY");
 

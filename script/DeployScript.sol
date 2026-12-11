@@ -7,6 +7,9 @@ import {ComposableCoW} from "../src/ComposableCoW.sol";
 import {ICowShedFactory} from "../src/ComposableCowPoller.sol";
 import {CoWSettlement} from "../src/vendored/CoWSettlement.sol";
 
+/// @title Shared CREATE2 deployment checks
+/// @author Anxo Rodriguez
+/// @notice Resolves and validates script inputs and reports which deployments are pending.
 abstract contract DeployScript is Script {
     /// The EIP-712 domain `GPv2Signing` builds its separator from.
     bytes32 private constant DOMAIN_TYPE_HASH =
@@ -22,32 +25,8 @@ abstract contract DeployScript is Script {
     /// `{salt: "v1.2.0"}` agree. See `.env.example`.
     function deploymentSalt() internal returns (bytes32 salt) {
         string memory text = vm.envOr("SALT", string("v1.0.0"));
-        uint256 length = bytes(text).length;
-        require(length <= 32, "SALT must be at most 32 bytes");
-
-        assembly {
-            salt := mload(add(text, 32))
-        }
-
-        // `mload` reads a full word, so discard whatever followed the string in memory.
-        salt &= bytes32(type(uint256).max << (8 * (32 - length)));
-    }
-
-    /// Where `new C{salt: salt}(args)` lands, for `initcode` = creation code followed by the
-    /// encoded constructor arguments.
-    function create2Address(bytes32 salt, bytes memory initcode) internal pure returns (address) {
-        bytes32 digest = keccak256(abi.encodePacked(bytes1(0xff), CREATE2_PROXY, salt, keccak256(initcode)));
-        return address(uint160(uint256(digest)));
-    }
-
-    /// Logs the contract and reports whether it still has to be deployed. `CREATE2` onto an address
-    /// that already holds code reverts with no message and takes the rest of the run with it, so
-    /// every deployment is guarded by this and a re-run turns into a no-op.
-    function pending(string memory name, bytes32 salt, bytes memory initcode) internal view returns (bool) {
-        address addr = create2Address(salt, initcode);
-        bool deployed = addr.code.length > 0;
-        console.log(deployed ? "present  " : "deploying", name, addr);
-        return !deployed;
+        require(bytes(text).length < 33, "SALT must be at most 32 bytes");
+        salt = bytes32(bytes(text));
     }
 
     /// The `GPv2Settlement` from `SETTLEMENT`. `ComposableCoW` pins this immutably, so check it.
@@ -107,6 +86,23 @@ abstract contract DeployScript is Script {
         );
 
         factory = ICowShedFactory(addr);
+    }
+
+    /// Logs the contract and reports whether it still has to be deployed. `CREATE2` onto an address
+    /// that already holds code reverts with no message and takes the rest of the run with it, so
+    /// every deployment is guarded by this and a re-run turns into a no-op.
+    function pending(string memory name, bytes32 salt, bytes memory initcode) internal view returns (bool) {
+        address addr = create2Address(salt, initcode);
+        bool deployed = addr.code.length > 0;
+        console.log(deployed ? "present  " : "deploying", name, addr);
+        return !deployed;
+    }
+
+    /// Where `new C{salt: salt}(args)` lands, for `initcode` = creation code followed by the
+    /// encoded constructor arguments.
+    function create2Address(bytes32 salt, bytes memory initcode) internal pure returns (address) {
+        bytes32 digest = keccak256(abi.encodePacked(bytes1(0xff), CREATE2_PROXY, salt, keccak256(initcode)));
+        return address(uint160(uint256(digest)));
     }
 
     /// The separator a `GPv2Settlement` at `settlement` must have on this chain.

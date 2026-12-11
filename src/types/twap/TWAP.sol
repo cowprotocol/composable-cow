@@ -25,8 +25,9 @@ string constant NOT_WITHIN_SPAN = "not within span";
  * @dev Designed to be used with the CoW Protocol Conditional Order Framework.
  */
 contract TWAP is BaseConditionalOrder {
-    // forge-lint: disable-next-line(screaming-snake-case-immutable) -- renaming desyncs the ABI from the deployed contract, see #151
-    ComposableCoW public immutable composableCow;
+    // forge-lint: disable-next-item(screaming-snake-case-immutable) -- renaming desyncs the ABI from the deployed contract, see #151
+    /// @notice The contract queried for the start time when a TWAP sets t0 to zero.
+    ComposableCoW public immutable composableCow; // solhint-disable-line immutable-vars-naming
 
     constructor(ComposableCoW _composableCow) {
         composableCow = _composableCow;
@@ -61,7 +62,7 @@ contract TWAP is BaseConditionalOrder {
         order = TWAPOrder.orderFor(twap);
 
         /// @dev Revert if the order is outside the TWAP bundle's span.
-        if (!(block.timestamp <= order.validTo)) {
+        if (block.timestamp > order.validTo) {
             revert IConditionalOrder.OrderNotValid(NOT_WITHIN_SPAN);
         }
     }

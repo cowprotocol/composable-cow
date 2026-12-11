@@ -50,16 +50,12 @@ contract MockCowShed is ERC1271Forwarder {
         OWNER = owner;
     }
 
+    receive() external payable {}
+
     /// @dev The factory calls this at deployment, atomically, so the executor cannot be front-run.
     function initialize(address executor) external {
         if (trustedExecutor != address(0)) revert AlreadyInitialized();
         trustedExecutor = executor;
-    }
-
-    /// @notice The digest the owner signs to authorize `calls`.
-    /// @dev Bound to this shed and chain, so a signature cannot be replayed onto another shed.
-    function hashToSign(MockShedCall[] calldata calls, bytes32 nonce) public view returns (bytes32) {
-        return keccak256(abi.encode(address(this), block.chainid, keccak256(abi.encode(calls)), nonce));
     }
 
     /// @notice Execute calls the owner signed for. This is the only path a third party can trigger.
@@ -78,7 +74,11 @@ contract MockCowShed is ERC1271Forwarder {
         _execute(calls);
     }
 
-    receive() external payable {}
+    /// @notice The digest the owner signs to authorize `calls`.
+    /// @dev Bound to this shed and chain, so a signature cannot be replayed onto another shed.
+    function hashToSign(MockShedCall[] calldata calls, bytes32 nonce) public view returns (bytes32) {
+        return keccak256(abi.encode(address(this), block.chainid, keccak256(abi.encode(calls)), nonce));
+    }
 
     function _execute(MockShedCall[] calldata calls) private {
         for (uint256 i; i < calls.length; ++i) {
@@ -117,9 +117,13 @@ contract MockCowShedFactory {
         COMPOSABLE_COW = _composableCow;
     }
 
-    /// @notice The shed address for `owner`, whether or not it is deployed yet.
-    function proxyOf(address owner) public view returns (address) {
-        return _derive(_ownerSalt(owner), owner);
+    /// @notice Relay an owner-signed bundle, deploying the shed on first use. Permissionless.
+    function executeHooks(MockShedCall[] calldata calls, bytes32 nonce, address owner, bytes calldata signature)
+        external
+        returns (address proxy)
+    {
+        proxy = initializeProxy(owner);
+        MockCowShed(payable(proxy)).executeHooks(calls, nonce, signature);
     }
 
     /// @notice Deploy `owner`'s shed if it does not exist. Idempotent and permissionless.
@@ -133,23 +137,19 @@ contract MockCowShedFactory {
         }
     }
 
-    /// @notice Relay an owner-signed bundle, deploying the shed on first use. Permissionless.
-    function executeHooks(MockShedCall[] calldata calls, bytes32 nonce, address owner, bytes calldata signature)
-        external
-        returns (address proxy)
-    {
-        proxy = initializeProxy(owner);
-        MockCowShed(payable(proxy)).executeHooks(calls, nonce, signature);
-    }
-
-    function _ownerSalt(address owner) internal pure returns (bytes32) {
-        return bytes32(uint256(uint160(owner)));
+    /// @notice The shed address for `owner`, whether or not it is deployed yet.
+    function proxyOf(address owner) public view returns (address) {
+        return _derive(_ownerSalt(owner), owner);
     }
 
     function _derive(bytes32 salt, address owner) internal view returns (address) {
         bytes32 initCodeHash =
             keccak256(abi.encodePacked(PROXY_CREATION_CODE, abi.encode(COMPOSABLE_COW, owner)));
         return address(uint160(uint256(keccak256(abi.encodePacked(hex"ff", address(this), salt, initCodeHash)))));
+    }
+
+    function _ownerSalt(address owner) internal pure returns (bytes32) {
+        return bytes32(uint256(uint160(owner)));
     }
 }
 
@@ -161,10 +161,6 @@ contract MockCowShedFactory {
 contract MockCowShedExecutorFactory is MockCowShedFactory {
     constructor(ComposableCoW _composableCow) MockCowShedFactory(_composableCow) {}
 
-    function proxyOf(address owner, address trustedExecutor, bytes32 salt) public view returns (address) {
-        return _derive(_executorSalt(owner, trustedExecutor, salt), owner);
-    }
-
     function initializeProxy(address owner, address trustedExecutor, bytes32 salt) public returns (address proxy) {
         bytes32 create2Salt = _executorSalt(owner, trustedExecutor, salt);
         proxy = _derive(create2Salt, owner);
@@ -173,6 +169,10 @@ contract MockCowShedExecutorFactory is MockCowShedFactory {
             MockCowShed(payable(proxy)).initialize(trustedExecutor);
             ownerOf[proxy] = owner;
         }
+    }
+
+    function proxyOf(address owner, address trustedExecutor, bytes32 salt) public view returns (address) {
+        return _derive(_executorSalt(owner, trustedExecutor, salt), owner);
     }
 
     function _executorSalt(address owner, address trustedExecutor, bytes32 salt) internal pure returns (bytes32) {

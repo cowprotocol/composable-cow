@@ -16,11 +16,13 @@ import {TWAP, TWAPOrder} from "../src/types/twap/TWAP.sol";
 
 /**
  * @title Submit a single order to ComposableCoW
+ * @notice Submits an example TWAP order from a single-owner Safe.
  * @author mfw78 <mfw78@rndlabs.xyz>
  */
 contract SubmitSingleOrder is Script {
     using SafeLib for Safe;
 
+    /// @notice Broadcast the order through the configured Safe and ComposableCoW.
     function run() external {
         uint256 deployerPrivateKey = vm.envUint("PRIVATE_KEY");
 

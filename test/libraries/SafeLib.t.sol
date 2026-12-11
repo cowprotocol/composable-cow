@@ -59,7 +59,7 @@ library SafeLib {
         signers = signers.sortAccounts();
 
         bytes memory signatures;
-        for (uint256 i = 0; i < signers.length; i++) {
+        for (uint256 i = 0; i < signers.length; ++i) {
             signatures = abi.encodePacked(signatures, signers[i].signPacked(setHandlerTx));
         }
 

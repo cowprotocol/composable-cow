@@ -4,7 +4,8 @@ pragma solidity >=0.8.0 <0.9.0;
 import {ISwapGuard, IERC165} from "../interfaces/ISwapGuard.sol";
 
 /**
- * @title An abstract base contract for Swap Guards to inherit from
+ * @title Base swap guard
+ * @notice Advertises ERC-165 support for the swap guard interface.
  * @author mfw78 <mfw78@rndlabs.xyz>
  */
 abstract contract BaseSwapGuard is ISwapGuard {

@@ -6,35 +6,22 @@ import {IAggregatorV3Interface} from "../src/interfaces/IAggregatorV3Interface.s
 import {StopLoss, STRIKE_NOT_REACHED, ORACLE_STALE_PRICE, ORACLE_INVALID_PRICE, ORDER_EXPIRED} from "../src/types/StopLoss.sol";
 
 contract ComposableCoWStopLossTest is BaseComposableCoWTest {
-    IERC20 immutable SELL_TOKEN = IERC20(address(0x1));
-    IERC20 immutable BUY_TOKEN = IERC20(address(0x2));
-    address constant SELL_ORACLE = address(0x3);
-    address constant BUY_ORACLE = address(0x4);
-    bytes32 constant APP_DATA = bytes32(0x0);
+    address internal constant SELL_ORACLE = address(0x3);
+    address internal constant BUY_ORACLE = address(0x4);
+    bytes32 internal constant APP_DATA = bytes32(0x0);
 
-    uint8 constant DEFAULT_DECIMALS = 18;
+    uint8 internal constant DEFAULT_DECIMALS = 18;
 
-    StopLoss stopLoss;
-    address safe;
+    IERC20 internal immutable SELL_TOKEN = IERC20(address(0x1));
+    IERC20 internal immutable BUY_TOKEN = IERC20(address(0x2));
+
+    StopLoss internal stopLoss;
+    address internal safe;
 
     function setUp() public virtual override(BaseComposableCoWTest) {
         super.setUp();
 
         stopLoss = new StopLoss();
-    }
-
-    function mockOracle(address mock, int256 price, uint256 updatedAt, uint8 decimals)
-        internal
-        returns (IAggregatorV3Interface iface)
-    {
-        iface = IAggregatorV3Interface(mock);
-        vm.mockCall(mock, abi.encodeWithSelector(iface.latestRoundData.selector), abi.encode(0, price, 0, updatedAt, 0));
-        vm.mockCall(mock, abi.encodeWithSelector(iface.decimals.selector), abi.encode(decimals));
-    }
-
-    function mockToken(IERC20 token, uint8 decimals) internal returns (IERC20 iface) {
-        iface = IERC20(token);
-        vm.mockCall(address(token), abi.encodeWithSelector(iface.decimals.selector), abi.encode(decimals));
     }
 
     function test_strikePriceNotMet_concrete() public {
@@ -368,5 +355,19 @@ contract ComposableCoWStopLossTest is BaseComposableCoWTest {
         assertEq(order.partiallyFillable, false);
         assertEq(order.sellTokenBalance, GPv2Order.BALANCE_ERC20);
         assertEq(order.buyTokenBalance, GPv2Order.BALANCE_ERC20);
+    }
+
+    function mockOracle(address mock, int256 price, uint256 updatedAt, uint8 decimals)
+        internal
+        returns (IAggregatorV3Interface iface)
+    {
+        iface = IAggregatorV3Interface(mock);
+        vm.mockCall(mock, abi.encodeWithSelector(iface.latestRoundData.selector), abi.encode(0, price, 0, updatedAt, 0));
+        vm.mockCall(mock, abi.encodeWithSelector(iface.decimals.selector), abi.encode(decimals));
+    }
+
+    function mockToken(IERC20 token, uint8 decimals) internal returns (IERC20 iface) {
+        iface = IERC20(token);
+        vm.mockCall(address(token), abi.encodeWithSelector(iface.decimals.selector), abi.encode(decimals));
     }
 }
