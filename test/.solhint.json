@@ -1,0 +1,9 @@
+{
+  "extends": "solhint:recommended",
+  "rules": {
+    "compiler-version": ["error", "^0.8"],
+    "import-path-check": "off",
+    "func-name-mixedcase": "off",
+    "use-natspec": "off"
+  }
+}

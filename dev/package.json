@@ -1,6 +1,9 @@
 {
   "name": "composable-cow-dev",
   "private": true,
+  "scripts": {
+    "lint": "cd .. && solhint --disc --max-warnings 0"
+  },
   "devDependencies": {
     "solhint": "6.2.1"
   }
