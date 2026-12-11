@@ -15,6 +15,7 @@ import {
 import {ComposableCoW} from "../../src/ComposableCoW.sol";
 import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
 import {IConditionalOrder} from "../../src/interfaces/IConditionalOrder.sol";
+import {AavePartialPositionProtection} from "../../src/types/AavePartialPositionProtection.sol";
 import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol";
 import {ConditionalOrdersUtilsLib} from "../../src/types/ConditionalOrdersUtilsLib.sol";
 import {CoWSettlement} from "../../src/vendored/CoWSettlement.sol";
@@ -548,15 +549,87 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     }
 
     function _fill(GPv2Trade.Data[] memory trades, GPv2Interaction.Data[][3] memory interactions) internal {
+        _fill(trades, interactions, PRINCIPAL);
+    }
+
+    function _fill(GPv2Trade.Data[] memory trades, GPv2Interaction.Data[][3] memory interactions, uint256 principal)
+        internal
+    {
         IERC20[] memory tokens = new IERC20[](2);
         (tokens[0], tokens[DEBT_TOKEN_INDEX]) = (token0, token1);
         uint256[] memory prices = new uint256[](2);
         (prices[0], prices[DEBT_TOKEN_INDEX]) = (COLLATERAL_CLEARING_PRICE, DEBT_CLEARING_PRICE);
         bytes memory batch = abi.encodeCall(GPv2Settlement.settle, (tokens, prices, trades, interactions));
         Loan.Data[] memory loans = new Loan.Data[](1);
-        loans[0] = Loan.Data(PRINCIPAL, address(protector), address(this), address(token1));
+        loans[0] = Loan.Data(principal, address(protector), address(this), address(token1));
 
         vm.prank(solver.addr);
         router.flashLoanAndSettle(loans, batch);
+    }
+
+    function test_partialBuyContinuesAboveTriggerAndRollsBackFailedLastFill() external {
+        IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
+        IConditionalOrder handler = new AavePartialPositionProtection();
+        protector = new MockBaseAavePositionProtector(
+            handler, registry, CoWSettlement(address(settlement)), IAaveFlashLender(address(this)), router, BORROWER
+        );
+        protector.setDebt(INITIAL_DEBT);
+        protector.setOraclePrices(ORACLE_PRICE, ORACLE_PRICE, TOKEN_DECIMALS, TOKEN_DECIMALS);
+        protector.setHealthFactors(TRIGGER_HF, HF_ABOVE_TRIGGER);
+        vm.startPrank(BORROWER);
+        token0.approve(address(protector), INITIAL_COLLATERAL);
+        protector.registerProtection(settings);
+        vm.stopPrank();
+        bytes memory document = bytes('{"appCode":"aave-protection-1","metadata":{}}');
+        bytes memory input = bytes.concat(
+            abi.encode(
+                token0,
+                token1,
+                SELL_LIMIT,
+                BUY_AMOUNT,
+                keccak256(document),
+                ORDER_VALID_TO,
+                protector.registrationGeneration()
+            ),
+            document
+        );
+        (GPv2Order.Data memory order, bytes memory signature) = registry.getTradeableOrderWithSignature(
+            address(protector), IConditionalOrder.ConditionalOrderParams(handler, 0, ""), input, new bytes32[](0)
+        );
+        bytes32 digest = GPv2Order.hash(order, settlement.domainSeparator());
+        bytes memory uid = abi.encodePacked(digest, address(protector), ORDER_VALID_TO);
+        GPv2Trade.Data[] memory trades = quotedTrades;
+        trades[0].flags = GPv2TradeEncoder.encodeFlags(order, GPv2Signing.Scheme.Eip1271);
+        trades[0].signature = abi.encodePacked(address(protector), signature);
+        trades[0].receiver = address(protector);
+        trades[0].appData = order.appData;
+        trades[0].executedAmount = 30;
+        GPv2Interaction.Data[][3] memory interactions;
+        _fill(trades, interactions, 24);
+        assertEq(settlement.filledAmount(uid), 30);
+        assertEq(protector.activePartialDigest(), digest);
+        assertFalse(protector.quoteInputs().needsProtection);
+        trades[0].executedAmount = 20;
+        vm.expectRevert(
+            abi.encodeWithSelector(IAavePositionProtector.TargetHealthFactorMissed.selector, HF_ABOVE_TRIGGER)
+        );
+        _fill(trades, interactions, 16);
+        assertEq(settlement.filledAmount(uid), 30);
+        assertEq(protector.quoteInputs().position.debt, INITIAL_DEBT - 24);
+        protector.setHealthFactors(HF_ABOVE_TRIGGER, TARGET_HF);
+        // A 30-unit share debit would make this 10-unit sale exceed the 35 units still signed.
+        protector.setOraclePrices(1, 2, TOKEN_DECIMALS, TOKEN_DECIMALS);
+        protector.setWithdrawalRounding(30);
+        vm.expectRevert(IAavePositionProtector.InsufficientCollateralAllowance.selector);
+        _fill(trades, interactions, 16);
+        assertEq(settlement.filledAmount(uid), 30);
+        assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL - 15);
+        protector.setWithdrawalRounding(0);
+        _fill(trades, interactions, 16);
+        assertEq(settlement.filledAmount(uid), BUY_AMOUNT);
+        (uint256 filled, uint256 spent, bool closed) = protector.partialProgress(digest);
+        assertEq(filled, BUY_AMOUNT);
+        assertEq(spent, COLLATERAL_SOLD);
+        assertTrue(closed);
     }
 }

@@ -12,6 +12,7 @@ import {IFlashLoanRouter} from "../../src/vendored/IFlashLoanRouter.sol";
 contract MockBaseAavePositionProtector is BaseAavePositionProtector {
     uint256 internal debt;
     uint256 internal repaymentFee;
+    uint256 internal withdrawalRounding;
     uint256 internal healthFactor;
     uint256 internal healthFactorAfterRepayment;
     uint256 internal collateralPrice;
@@ -30,6 +31,10 @@ contract MockBaseAavePositionProtector is BaseAavePositionProtector {
 
     function registerProtection(PositionProtectionConfig calldata settings) external onlyBorrower whenIdle {
         _registerProtection(settings);
+    }
+
+    function setWithdrawalRounding(uint256 amount) external {
+        withdrawalRounding = amount;
     }
 
     function setDebt(uint256 amount) external {
@@ -62,7 +67,10 @@ contract MockBaseAavePositionProtector is BaseAavePositionProtector {
         p.healthFactor = healthFactor;
         p.allowance = settings.collateralToken.allowance(BORROWER, address(this));
 
-        if (p.allowance != 0 && p.debt != 0 && _isInTriggerRange(p.healthFactor, settings.triggerHF)) {
+        if (
+            p.allowance != 0 && p.debt != 0
+                && (_isInTriggerRange(p.healthFactor, settings.triggerHF) || _hasLivePartial())
+        ) {
             p.collateralBalance = settings.collateralToken.balanceOf(BORROWER);
         }
     }
@@ -96,7 +104,10 @@ contract MockBaseAavePositionProtector is BaseAavePositionProtector {
         returns (uint256)
     {
         require(settings.collateralToken.transferFrom(BORROWER, address(this), amount));
-        return amount;
+        if (withdrawalRounding != 0) {
+            require(settings.collateralToken.transferFrom(BORROWER, address(FLASH_LENDER), withdrawalRounding));
+        }
+        return amount + withdrawalRounding;
     }
 
     function _refundUnusedCollateral(PositionProtectionConfig memory settings, uint256 amount)
