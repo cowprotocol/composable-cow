@@ -4,23 +4,6 @@ pragma solidity >=0.8.0 <0.9.0;
 import {IConditionalOrder} from "../../src/interfaces/IConditionalOrder.sol";
 
 library ComposableCoWLib {
-    function hash(IConditionalOrder.ConditionalOrderParams memory params) internal pure returns (bytes32) {
-        return keccak256(bytes.concat(keccak256(abi.encode(params))));
-    }
-
-    function sort(bytes32[] memory array) internal pure returns (bytes32[] memory) {
-        for (uint256 i = 0; i < array.length; i++) {
-            for (uint256 j = i + 1; j < array.length; j++) {
-                if (array[i] > array[j]) {
-                    bytes32 temp = array[i];
-                    array[i] = array[j];
-                    array[j] = temp;
-                }
-            }
-        }
-        return array;
-    }
-
     /**
      * Generate a Merkle root and proof for a leaf in a tree
      * @param leaves to be inserted into the tree
@@ -40,13 +23,13 @@ library ComposableCoWLib {
         function (bytes32[] memory, uint256) internal pure returns (bytes32[] memory) getProof
     ) internal returns (bytes32, bytes32[] memory, IConditionalOrder.ConditionalOrderParams memory) {
         // 1. Create a mapping of hashes to leaves
-        for (uint256 i = 0; i < leaves.length; i++) {
+        for (uint256 i = 0; i < leaves.length; ++i) {
             m[hash(leaves[i])] = leaves[i];
         }
 
         // 2. Create keccak256 hashes of the leaves
         bytes32[] memory hashes = new bytes32[](leaves.length);
-        for (uint256 i = 0; i < leaves.length; i++) {
+        for (uint256 i = 0; i < leaves.length; ++i) {
             hashes[i] = hash(leaves[i]);
         }
 
@@ -63,5 +46,22 @@ library ComposableCoWLib {
         IConditionalOrder.ConditionalOrderParams memory leaf = m[sortedHashes[n]];
 
         return (root, proof, leaf);
+    }
+
+    function hash(IConditionalOrder.ConditionalOrderParams memory params) internal pure returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(params))));
+    }
+
+    function sort(bytes32[] memory array) internal pure returns (bytes32[] memory) {
+        for (uint256 i = 0; i < array.length; ++i) {
+            for (uint256 j = i + 1; j < array.length; ++j) {
+                if (array[i] > array[j]) {
+                    bytes32 temp = array[i];
+                    array[i] = array[j];
+                    array[j] = temp;
+                }
+            }
+        }
+        return array;
     }
 }

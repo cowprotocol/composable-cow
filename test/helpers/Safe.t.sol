@@ -37,11 +37,6 @@ abstract contract SafeHelper {
         signMessageLib = new SignMessageLib();
     }
 
-    /**
-     * @dev Override this function to return the signers for the `Safe` instance.
-     */
-    function signers() internal view virtual returns (TestAccount[] memory);
-
     function setFallbackHandler(Safe safe, address _handler) internal {
         // do the transaction
         safe.execute(
@@ -73,4 +68,9 @@ abstract contract SafeHelper {
             signers()
         );
     }
+
+    /**
+     * @dev Override this function to return the signers for the `Safe` instance.
+     */
+    function signers() internal view virtual returns (TestAccount[] memory);
 }

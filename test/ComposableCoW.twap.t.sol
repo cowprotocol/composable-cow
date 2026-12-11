@@ -43,10 +43,10 @@ contract ComposableCoWTwapTest is BaseComposableCoWTest {
     using ComposableCoWLib for IConditionalOrder.ConditionalOrderParams[];
     using SafeLib for Safe;
 
-    TWAPOrder.Data defaultBundle;
-    bytes32 defaultBundleHash;
-    bytes defaultBundleBytes;
-    IValueFactory currentBlockTimestampFactory;
+    TWAPOrder.Data internal defaultBundle;
+    bytes32 internal defaultBundleHash;
+    bytes internal defaultBundleBytes;
+    IValueFactory internal currentBlockTimestampFactory;
 
     mapping(bytes32 => uint256) public orderFills;
 
@@ -506,11 +506,11 @@ contract ComposableCoWTwapTest is BaseComposableCoWTest {
                     settle(address(safe1), bob, order, signature, bytes4(0));
 
                     orderFills[orderDigest] = 1;
-                    totalFills++;
+                    ++totalFills;
                 }
 
                 // only count this second if we didn't revert
-                numSecsProcessed++;
+                ++numSecsProcessed;
             } catch (bytes memory lowLevelData) {
                 bytes4 receivedSelector = _selector(lowLevelData);
 
@@ -518,12 +518,12 @@ contract ComposableCoWTwapTest is BaseComposableCoWTest {
                 if (block.timestamp == endTime && receivedSelector == IConditionalOrder.OrderNotValid.selector) {
                     break;
                 } else if (block.timestamp > endTime) {
-                    revert("OrderNotValid() should have been thrown");
+                    revert("Expected OrderNotValid()");
                 }
 
                 // The order should always be valid because there is no span
                 if (span == 0 && receivedSelector == IConditionalOrder.OrderNotValid.selector) {
-                    revert("OrderNotValid() should not be thrown");
+                    revert("Unexpected OrderNotValid()");
                 }
             }
             vm.warp(block.timestamp + 1 seconds);

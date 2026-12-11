@@ -26,18 +26,18 @@ contract BaseComposableCoWTest is Base, Merkle {
     using ComposableCoWLib for IConditionalOrder.ConditionalOrderParams;
     using SafeLib for Safe;
 
+    ComposableCoW internal composableCow;
+
+    TestConditionalOrderGenerator internal passThrough;
+    TestContextSpecifyValue internal testContextValue;
+    MirrorConditionalOrder internal mirror;
+    TWAP internal twap;
+
+    mapping(bytes32 => IConditionalOrder.ConditionalOrderParams) public leaves;
+
     event MerkleRootSet(address indexed owner, bytes32 root, ComposableCoW.Proof proof);
     event ConditionalOrderCreated(address indexed owner, IConditionalOrder.ConditionalOrderParams params);
     event SwapGuardSet(address indexed owner, ISwapGuard swapGuard);
-
-    ComposableCoW composableCow;
-
-    TestConditionalOrderGenerator passThrough;
-    TestContextSpecifyValue testContextValue;
-    MirrorConditionalOrder mirror;
-    TWAP twap;
-
-    mapping(bytes32 => IConditionalOrder.ConditionalOrderParams) public leaves;
 
     function setUp() public virtual override(Base) {
         // setup Base
@@ -156,6 +156,47 @@ contract BaseComposableCoWTest is Base, Merkle {
         }
     }
 
+    function getBundle(Safe safe, uint256 n)
+        internal
+        returns (IConditionalOrder.ConditionalOrderParams[] memory _leaves)
+    {
+        TWAPOrder.Data memory twapData = TWAPOrder.Data({
+            sellToken: token0,
+            buyToken: token1,
+            receiver: address(0),
+            partSellAmount: 1,
+            minPartLimit: 1,
+            t0: block.timestamp,
+            n: 2,
+            t: 3600,
+            span: 0,
+            appData: keccak256("test.twap")
+        });
+
+        // 2. Create n conditional orders as leaves of the ComposableCoW
+        _leaves = new IConditionalOrder.ConditionalOrderParams[](n);
+        for (uint256 i = 0; i < _leaves.length; ++i) {
+            _leaves[i] = IConditionalOrder.ConditionalOrderParams({
+                handler: twap,
+                salt: keccak256(abi.encode(bytes32(i))),
+                staticInput: abi.encode(twapData)
+            });
+        }
+
+        // 3. Set the ERC20 allowance for the bundle
+        safe.execute(
+            address(twapData.sellToken),
+            0,
+            abi.encodeWithSelector(IERC20.approve.selector, address(relayer), twapData.n * twapData.partSellAmount),
+            Enum.Operation.Call,
+            signers()
+        );
+    }
+
+    function getPassthroughOrder() internal view returns (IConditionalOrder.ConditionalOrderParams memory) {
+        return createOrder(passThrough, keccak256("pass through order"), bytes(""));
+    }
+
     function getBlankOrder() internal pure returns (GPv2Order.Data memory order) {
         return getOrderWithAppData(keccak256("blank order"));
     }
@@ -188,47 +229,6 @@ contract BaseComposableCoWTest is Base, Merkle {
             salt: salt,
             staticInput: staticInput
         });
-    }
-
-    function getPassthroughOrder() internal view returns (IConditionalOrder.ConditionalOrderParams memory) {
-        return createOrder(passThrough, keccak256("pass through order"), bytes(""));
-    }
-
-    function getBundle(Safe safe, uint256 n)
-        internal
-        returns (IConditionalOrder.ConditionalOrderParams[] memory _leaves)
-    {
-        TWAPOrder.Data memory twapData = TWAPOrder.Data({
-            sellToken: token0,
-            buyToken: token1,
-            receiver: address(0),
-            partSellAmount: 1,
-            minPartLimit: 1,
-            t0: block.timestamp,
-            n: 2,
-            t: 3600,
-            span: 0,
-            appData: keccak256("test.twap")
-        });
-
-        // 2. Create n conditional orders as leaves of the ComposableCoW
-        _leaves = new IConditionalOrder.ConditionalOrderParams[](n);
-        for (uint256 i = 0; i < _leaves.length; i++) {
-            _leaves[i] = IConditionalOrder.ConditionalOrderParams({
-                handler: twap,
-                salt: keccak256(abi.encode(bytes32(i))),
-                staticInput: abi.encode(twapData)
-            });
-        }
-
-        // 3. Set the ERC20 allowance for the bundle
-        safe.execute(
-            address(twapData.sellToken),
-            0,
-            abi.encodeWithSelector(IERC20.approve.selector, address(relayer), twapData.n * twapData.partSellAmount),
-            Enum.Operation.Call,
-            signers()
-        );
     }
 }
 
@@ -287,6 +287,7 @@ contract MirrorConditionalOrder is IConditionalOrder {
         GPv2Order.Data calldata
     ) external pure override {
         // use assembly to set the return data to calldata
+        // solhint-disable-next-line no-inline-assembly
         assembly {
             calldatacopy(0, 0, calldatasize())
             revert(0, calldatasize())

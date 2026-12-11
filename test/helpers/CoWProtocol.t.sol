@@ -26,16 +26,16 @@ abstract contract CoWProtocol is Test, Tokens {
     using TestAccountLib for TestAccount;
 
     // --- constants
-    uint256 constant PAUSE_WINDOW_DURATION = 7776000;
-    uint256 constant BUFFER_PERIOD_DURATION = 2592000;
+    uint256 internal constant PAUSE_WINDOW_DURATION = 7776000;
+    uint256 internal constant BUFFER_PERIOD_DURATION = 2592000;
 
     // --- contracts
     IVault public vault;
     GPv2Settlement public settlement;
 
     // --- accounts
-    TestAccount admin;
-    TestAccount solver;
+    TestAccount internal admin;
+    TestAccount internal solver;
 
     address public relayer;
 

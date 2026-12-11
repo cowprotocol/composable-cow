@@ -15,22 +15,22 @@ library GPv2TradeEncoder {
     using GPv2Order for GPv2Order.Data;
 
     // uint256 constant FLAG_ORDER_KIND_SELL = 0x00;
-    uint256 constant FLAG_ORDER_KIND_BUY = 0x01;
+    uint256 internal constant FLAG_ORDER_KIND_BUY = 0x01;
 
     // uint256 constant FLAG_FILL_FOK = 0x00;
-    uint256 constant FLAG_FILL_PARTIAL = 0x02;
+    uint256 internal constant FLAG_FILL_PARTIAL = 0x02;
 
     // uint256 constant FLAG_SELL_TOKEN_ERC20_TOKEN_BALANCE = 0x00;
-    uint256 constant FLAG_SELL_TOKEN_BALANCER_EXTERNAL = 0x08;
-    uint256 constant FLAG_SELL_TOKEN_BALANCER_INTERNAL = 0x0c;
+    uint256 internal constant FLAG_SELL_TOKEN_BALANCER_EXTERNAL = 0x08;
+    uint256 internal constant FLAG_SELL_TOKEN_BALANCER_INTERNAL = 0x0c;
 
     // uint256 constant FLAG_BUY_TOKEN_ERC20_TOKEN_BALANCE = 0x00;
-    uint256 constant FLAG_BUY_TOKEN_BALANCER_INTERNAL = 0x10;
+    uint256 internal constant FLAG_BUY_TOKEN_BALANCER_INTERNAL = 0x10;
 
     // uint256 constant FLAG_SIGNATURE_SCHEME_EIP712 = 0x00;
-    uint256 constant FLAG_SIGNATURE_SCHEME_ETHSIGN = 0x20;
-    uint256 constant FLAG_SIGNATURE_SCHEME_EIP1271 = 0x40;
-    uint256 constant FLAG_SIGNATURE_SCHEME_PRESIGN = 0x60;
+    uint256 internal constant FLAG_SIGNATURE_SCHEME_ETHSIGN = 0x20;
+    uint256 internal constant FLAG_SIGNATURE_SCHEME_EIP1271 = 0x40;
+    uint256 internal constant FLAG_SIGNATURE_SCHEME_PRESIGN = 0x60;
 
     /// @dev Decodes trade flags.
     ///

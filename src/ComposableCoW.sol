@@ -16,21 +16,12 @@ import {IValueFactory} from "./interfaces/IValueFactory.sol";
 import {CoWSettlement} from "./vendored/CoWSettlement.sol";
 
 /**
- * @title ComposableCoW - A contract that allows users to create multiple conditional orders
+ * @title ComposableCoW
+ * @notice Authorizes conditional orders and verifies them on behalf of their owners.
  * @author mfw78 <mfw78@rndlabs.xyz>
  * @dev Designed to be used with Safe + ExtensibleFallbackHandler
  */
 contract ComposableCoW is ISafeSignatureVerifier {
-    // --- errors
-    error ProofNotAuthed();
-    error SingleOrderNotAuthed();
-    error SwapGuardRestricted();
-    error InvalidHandler();
-    error InvalidFallbackHandler();
-    error InterfaceNotSupported();
-
-    // --- types
-
     // A struct to encapsulate order parameters / offchain input
     struct PayloadStruct {
         bytes32[] proof;
@@ -44,50 +35,60 @@ contract ComposableCoW is ISafeSignatureVerifier {
         bytes data;
     }
 
-    // --- events
+    // forge-lint: disable-next-item(screaming-snake-case-immutable) -- renaming desyncs the ABI from the deployed contract, see #151
+    /// @notice Settlement domain separator used to generate signatures.
+    bytes32 public immutable domainSeparator; // solhint-disable-line immutable-vars-naming
 
-    // An event emitted when a user sets their merkle root
-    event MerkleRootSet(address indexed owner, bytes32 root, Proof proof);
-    event ConditionalOrderCreated(address indexed owner, IConditionalOrder.ConditionalOrderParams params);
-    event SwapGuardSet(address indexed owner, ISwapGuard swapGuard);
-
-    // --- state
-    // Domain separator is only used for generating signatures
-    // forge-lint: disable-next-line(screaming-snake-case-immutable) -- renaming desyncs the ABI from the deployed contract, see #151
-    bytes32 public immutable domainSeparator;
-    /// @dev Mapping of owner's merkle roots
+    /// @notice The Merkle root authorized by each owner.
     mapping(address => bytes32) public roots;
-    /// @dev Mapping of owner's single orders
+
+    /// @notice Whether the owner authorized a single order by its parameter hash.
     mapping(address => mapping(bytes32 => bool)) public singleOrders;
-    // @dev Mapping of owner's swap guard
+
+    /// @notice The swap guard chosen by each owner.
     mapping(address => ISwapGuard) public swapGuards;
-    // @dev Mapping of owner's on-chain storage slots
+
+    /// @notice Values stored in each owner's cabinet, keyed by context.
     mapping(address => mapping(bytes32 => bytes32)) public cabinet;
 
-    // --- constructor
+    /// @notice Emitted when an owner sets the Merkle root of their conditional orders.
+    /// @param owner The account setting the root.
+    /// @param root The new Merkle root.
+    /// @param proof Information for locating the proofs.
+    event MerkleRootSet(address indexed owner, bytes32 root, Proof proof);
+
+    /// @notice Announces a single order for off-chain watchers.
+    /// @param owner The account authorizing the order.
+    /// @param params The parameters identifying the order.
+    event ConditionalOrderCreated(address indexed owner, IConditionalOrder.ConditionalOrderParams params);
+
+    /// @notice Emitted when an owner updates their swap guard.
+    /// @param owner The account setting the guard.
+    /// @param swapGuard The guard used to check the owner's orders.
+    event SwapGuardSet(address indexed owner, ISwapGuard swapGuard);
+
+    error ProofNotAuthed();
+
+    error SingleOrderNotAuthed();
+
+    error SwapGuardRestricted();
+
+    error InvalidHandler();
+
+    error InvalidFallbackHandler();
+
+    error InterfaceNotSupported();
 
     /**
+     * @notice Reads the order signing domain from the settlement contract.
      * @param _settlement The GPv2 settlement contract
      */
     constructor(address _settlement) {
         domainSeparator = CoWSettlement(_settlement).domainSeparator();
     }
 
-    // --- setters
-
     /**
-     * Set the merkle root of the user's conditional orders
-     * @notice Set the merkle root of the user's conditional orders
-     * @param root The merkle root of the user's conditional orders
-     * @param proof Where to find the proofs
-     */
-    function setRoot(bytes32 root, Proof calldata proof) public {
-        roots[msg.sender] = root;
-        emit MerkleRootSet(msg.sender, root, proof);
-    }
-
-    /**
-     * Set the merkle root of the user's conditional orders and store a value from on-chain in the cabinet
+     * @notice Set the merkle root of the user's conditional orders and store a value from on-chain in the cabinet
      * @param root The merkle root of the user's conditional orders
      * @param proof Where to find the proofs
      * @param factory A factory from which to get a value to store in the cabinet related to the merkle root
@@ -106,23 +107,7 @@ contract ComposableCoW is ISafeSignatureVerifier {
     }
 
     /**
-     * Authorise a single conditional order
-     * @param params The parameters of the conditional order
-     * @param dispatch Whether to dispatch the `ConditionalOrderCreated` event
-     */
-    function create(IConditionalOrder.ConditionalOrderParams calldata params, bool dispatch) public {
-        if (!(address(params.handler) != address(0))) {
-            revert InvalidHandler();
-        }
-
-        singleOrders[msg.sender][hash(params)] = true;
-        if (dispatch) {
-            emit ConditionalOrderCreated(msg.sender, params);
-        }
-    }
-
-    /**
-     * Authorise a single conditional order and store a value from on-chain in the cabinet
+     * @notice Authorise a single conditional order and store a value from on-chain in the cabinet
      * @param params The parameters of the conditional order
      * @param factory A factory from which to get a value to store in the cabinet
      * @param data Implementation specific off-chain data
@@ -144,7 +129,7 @@ contract ComposableCoW is ISafeSignatureVerifier {
     }
 
     /**
-     * Remove the authorisation of a single conditional order
+     * @notice Remove the authorisation of a single conditional order
      * @param singleOrderHash The hash of the single conditional order to remove
      */
     function remove(bytes32 singleOrderHash) external {
@@ -153,15 +138,13 @@ contract ComposableCoW is ISafeSignatureVerifier {
     }
 
     /**
-     * Set the swap guard of the user's conditional orders
+     * @notice Set the swap guard of the user's conditional orders
      * @param swapGuard The address of the swap guard
      */
     function setSwapGuard(ISwapGuard swapGuard) external {
         swapGuards[msg.sender] = swapGuard;
         emit SwapGuardSet(msg.sender, swapGuard);
     }
-
-    // --- ISafeSignatureVerifier
 
     /**
      * @inheritdoc ISafeSignatureVerifier
@@ -208,10 +191,8 @@ contract ComposableCoW is ISafeSignatureVerifier {
         return ERC1271.isValidSignature.selector;
     }
 
-    // --- getters
-
     /**
-     * Get the `GPv2Order.Data` and signature for submitting to CoW Protocol API
+     * @notice Get the `GPv2Order.Data` and signature for submitting to CoW Protocol API
      * @param owner of the order
      * @param params `ConditionalOrderParams` for the order
      * @param offchainInput any dynamic off-chain input for generating the discrete order
@@ -254,7 +235,8 @@ contract ComposableCoW is ISafeSignatureVerifier {
             if (!supported) {
                 revert InvalidFallbackHandler();
             }
-            signature = abi.encodeWithSignature(
+            // The Safe handler requires this exact function signature.
+            signature = abi.encodeWithSignature( // solhint-disable-line gas-small-strings
                 "safeSignature(bytes32,bytes32,bytes,bytes)",
                 domainSeparator,
                 GPv2Order.TYPE_HASH,
@@ -268,10 +250,34 @@ contract ComposableCoW is ISafeSignatureVerifier {
         }
     }
 
-    // --- helper viewer functions
+    /**
+     * @notice Set the merkle root of the user's conditional orders
+     * @param root The merkle root of the user's conditional orders
+     * @param proof Where to find the proofs
+     */
+    function setRoot(bytes32 root, Proof calldata proof) public {
+        roots[msg.sender] = root;
+        emit MerkleRootSet(msg.sender, root, proof);
+    }
 
     /**
-     * Return the hash of the conditional order parameters
+     * @notice Authorise a single conditional order
+     * @param params The parameters of the conditional order
+     * @param dispatch Whether to dispatch the `ConditionalOrderCreated` event
+     */
+    function create(IConditionalOrder.ConditionalOrderParams calldata params, bool dispatch) public {
+        if (!(address(params.handler) != address(0))) {
+            revert InvalidHandler();
+        }
+
+        singleOrders[msg.sender][hash(params)] = true;
+        if (dispatch) {
+            emit ConditionalOrderCreated(msg.sender, params);
+        }
+    }
+
+    /**
+     * @notice Return the hash of the conditional order parameters
      * @param params `ConditionalOrderParams` for the order
      * @return hash of the conditional order parameters
      */
@@ -280,14 +286,13 @@ contract ComposableCoW is ISafeSignatureVerifier {
         return keccak256(abi.encode(params));
     }
 
-    // --- internal functions
-
     /**
-     * Check if the order has been authorised by the owner
+     * @notice Check if the order has been authorised by the owner
      * @dev If `proof.length == 0`, then we use the single order auth
      * @param owner of the order whose authorisation is being checked
      * @param params that uniquely identify the order
      * @param proof to assert that H(params) is in the merkle tree (optional)
+     * @return ctx Zero for a Merkle order, or the parameter hash for a single order.
      */
     function _auth(address owner, IConditionalOrder.ConditionalOrderParams memory params, bytes32[] memory proof)
         internal
@@ -313,7 +318,7 @@ contract ComposableCoW is ISafeSignatureVerifier {
     }
 
     /**
-     * Check the swap guard if the order is restricted or not
+     * @notice Returns whether the owner's swap guard permits the order.
      * @param owner who's swap guard to check
      * @param ctx of the order (bytes32(0) if a merkle tree is used, otherwise H(params))
      * @param params that uniquely identify the order

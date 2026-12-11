@@ -44,26 +44,27 @@ contract TestPollerERC1271Signer {
 /// @title ComposableCowPoller unit tests
 /// @notice Exercises registering a schedule for a composable TWAP created via `createWithContext`.
 contract ComposableCowPollerTest is BaseComposableCoWTest {
-    uint256 constant TWAP_PART_AMOUNT = 100e18;
-    uint256 constant LIMIT = 1e18;
-    uint256 constant N = 3;
-    uint256 constant FREQ = 1 hours;
-    bytes32 constant SALT = keccak256("twap");
-    bytes32 constant SECOND_SALT = keccak256("second twap");
+    uint256 internal constant TWAP_PART_AMOUNT = 100e18;
+    uint256 internal constant LIMIT = 1e18;
+    uint256 internal constant N = 3;
+    uint256 internal constant FREQ = 1 hours;
+    bytes32 internal constant SALT = keccak256("twap");
+    bytes32 internal constant SECOND_SALT = keccak256("second twap");
 
-    ComposableCowPoller poller;
-    IValueFactory currentBlockTimestampFactory;
-    MockCowShedFactory shedFactory;
+    ComposableCowPoller internal poller;
+    IValueFactory internal currentBlockTimestampFactory;
+    MockCowShedFactory internal shedFactory;
 
-    address funder;
-    uint256 funderPrivateKey;
+    address internal funder;
+    uint256 internal funderPrivateKey;
     /// @dev `funder`'s shed, the only address allowed on the `FromShed` paths.
-    address funderShed;
+    address internal funderShed;
 
     event ScheduleRegistered(
         bytes32 indexed id, address indexed owner, address indexed funder, uint96 authEpoch, bytes32 paramsHash
     );
     event ScheduleRevoked(bytes32 indexed id, address indexed owner, address indexed funder);
+    // solhint-disable-next-line gas-indexed-events
     event Pulled(bytes32 indexed id, bytes32 indexed orderDigest, uint256 amount);
 
     function setUp() public virtual override(BaseComposableCoWTest) {
@@ -83,159 +84,6 @@ contract ComposableCowPollerTest is BaseComposableCoWTest {
 
     function test_deployment() public {
         assertTrue(address(poller).code.length > 0, "poller deployed");
-    }
-
-    function _bundle() internal view returns (TWAPOrder.Data memory) {
-        return TWAPOrder.Data({
-            sellToken: token0,
-            buyToken: token1,
-            receiver: address(0), // protocol shorthand for the Safe owner
-            partSellAmount: TWAP_PART_AMOUNT,
-            minPartLimit: LIMIT,
-            t0: 0, // resolved from the cabinet via createWithContext
-            n: N,
-            t: FREQ,
-            span: 0, // each part is valid for its full FREQ interval
-            appData: keccak256("dca.pull")
-        });
-    }
-
-    /// @dev Creates a JIT-funded TWAP: order via context, the funder funds + approves the poller,
-    ///      and the schedule is registered. Returns the order's `paramsHash`
-    ///      (`ComposableCoW.hash(params)`, the cabinet/remove key) and the appData-independent
-    ///      poller schedule key `id` (used for pollFunds/revoke).
-    function _setupSchedule()
-        internal
-        returns (IConditionalOrder.ConditionalOrderParams memory params, bytes32 paramsHash, bytes32 id)
-    {
-        params = super.createOrder(twap, SALT, abi.encode(_bundle()));
-        _createWithContext(address(safe1), params, currentBlockTimestampFactory, bytes(""), false);
-        paramsHash = composableCow.hash(params);
-
-        // Capital lives in the funder (the EOA), which approves the poller for the full notional.
-        deal(address(token0), funder, TWAP_PART_AMOUNT * N);
-        vm.prank(funder);
-        token0.approve(address(poller), TWAP_PART_AMOUNT * N);
-
-        // Register the schedule (only the funder may do this). The schedule carries the handler,
-        // the funds source, the destination, the order's `salt` (so the poller can rebuild the
-        // hash on-chain) and its `staticInput`. The key is appData-independent so the funding hook
-        // can live in the order's own appData.
-        ComposableCowPoller.Schedule memory schedule = _schedule(SALT, abi.encode(_bundle()));
-        id = _register(schedule);
-
-        assertEq(id, poller.scheduleId(schedule), "id matches the off-chain derivation");
-    }
-
-    function _schedule(bytes32 salt, bytes memory staticInput)
-        internal
-        view
-        returns (ComposableCowPoller.Schedule memory)
-    {
-        return ComposableCowPoller.Schedule({
-            handler: IConditionalOrderGenerator(address(twap)),
-            authEpoch: 0,
-            funder: funder,
-            owner: address(safe1),
-            salt: salt,
-            staticInput: staticInput
-        });
-    }
-
-    function _expectedParamsHash(bytes32 salt, bytes memory staticInput) internal view returns (bytes32) {
-        return composableCow.hash(
-            IConditionalOrder.ConditionalOrderParams({
-                handler: IConditionalOrder(address(twap)),
-                salt: salt,
-                staticInput: staticInput
-            })
-        );
-    }
-
-    function _register(ComposableCowPoller.Schedule memory schedule) internal returns (bytes32 id) {
-        vm.prank(schedule.funder);
-        id = poller.register(schedule);
-    }
-
-    function _registerDigest(ComposableCowPoller.Schedule memory schedule, uint256 deadline, bytes32 domainSeparator)
-        internal
-        view
-        returns (bytes32)
-    {
-        bytes32 structHash = keccak256(
-            abi.encode(
-                poller.SCHEDULE_REGISTRATION_TYPEHASH(),
-                schedule.handler,
-                schedule.authEpoch,
-                schedule.funder,
-                schedule.owner,
-                schedule.salt,
-                keccak256(schedule.staticInput),
-                deadline
-            )
-        );
-        return keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash));
-    }
-
-    function _sign(uint256 privateKey, bytes32 digest) internal pure returns (bytes memory) {
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(privateKey, digest);
-        return abi.encodePacked(r, s, v);
-    }
-
-    function _signRegister(ComposableCowPoller.Schedule memory schedule, uint256 deadline)
-        internal
-        view
-        returns (bytes memory)
-    {
-        return _sign(funderPrivateKey, _registerDigest(schedule, deadline, poller.domainSeparator()));
-    }
-
-    function _revokeDigest(ComposableCowPoller.Schedule memory schedule, uint256 deadline, bytes32 domainSeparator)
-        internal
-        view
-        returns (bytes32)
-    {
-        bytes32 structHash = keccak256(
-            abi.encode(
-                poller.REVOKE_TYPEHASH(),
-                schedule.handler,
-                schedule.authEpoch,
-                schedule.funder,
-                schedule.owner,
-                schedule.salt,
-                deadline
-            )
-        );
-        return keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash));
-    }
-
-    function _signRevoke(ComposableCowPoller.Schedule memory schedule, uint256 deadline)
-        internal
-        view
-        returns (bytes memory)
-    {
-        return _sign(funderPrivateKey, _revokeDigest(schedule, deadline, poller.domainSeparator()));
-    }
-
-    function _revoke(ComposableCowPoller.Schedule memory schedule) internal returns (bytes32 id) {
-        vm.prank(schedule.funder);
-        return poller.revoke(schedule.handler, schedule.owner, schedule.salt);
-    }
-
-    function _revokeWithSignature(
-        ComposableCowPoller.Schedule memory schedule,
-        uint256 deadline,
-        bytes memory signature
-    ) internal returns (bytes32 id) {
-        return poller.revokeWithSignature(
-            schedule.handler, schedule.funder, schedule.owner, schedule.salt, schedule.authEpoch, deadline, signature
-        );
-    }
-
-    /// @dev The order's resolved start time `t0`, read back from the cabinet where
-    ///      `createWithContext` stored it via `CurrentBlockTimestampFactory`.
-    function _t0(bytes32 paramsHash) internal view returns (uint256) {
-        return uint256(composableCow.cabinet(address(safe1), paramsHash));
     }
 
     /// @dev A registered schedule is stored under its appData-independent id.
@@ -815,7 +663,7 @@ contract ComposableCowPollerTest is BaseComposableCoWTest {
         (, bytes32 paramsHash, bytes32 id) = _setupSchedule();
         uint256 t0 = _t0(paramsHash);
 
-        for (uint256 part = 0; part < N; part++) {
+        for (uint256 part = 0; part < N; ++part) {
             vm.warp(t0 + part * FREQ);
 
             assertEq(token0.balanceOf(address(safe1)), 0, "owner empty before part");
@@ -859,40 +707,6 @@ contract ComposableCowPollerTest is BaseComposableCoWTest {
 
         vm.expectRevert(ComposableCowPoller.OrderNotLive.selector);
         poller.pollFunds(id);
-    }
-
-    // --- registering from the funder's CowShed -----------------------------------------------
-
-    /// @dev A shed may only register schedules that fund itself, so its schedules name it as owner.
-    function _shedSchedule(bytes32 salt, bytes memory staticInput)
-        internal
-        view
-        returns (ComposableCowPoller.Schedule memory)
-    {
-        return ComposableCowPoller.Schedule({
-            handler: IConditionalOrderGenerator(address(twap)),
-            authEpoch: 0,
-            funder: funder,
-            owner: funderShed,
-            salt: salt,
-            staticInput: staticInput
-        });
-    }
-
-    function _registerFromShed(ComposableCowPoller.Schedule memory schedule) internal returns (bytes32 id) {
-        vm.prank(funderShed);
-        return poller.registerFromShed(schedule);
-    }
-
-    /// @dev Signs a hook bundle as the funder, deploying the shed first so its digest can be read.
-    ///      The real factory deploys on first use in exactly the same way.
-    function _signShedCalls(MockShedCall[] memory calls, bytes32 nonce) internal returns (bytes memory) {
-        shedFactory.initializeProxy(funder);
-        return _sign(funderPrivateKey, MockCowShed(payable(funderShed)).hashToSign(calls, nonce));
-    }
-
-    function _call(address target, bytes memory callData) internal pure returns (MockShedCall memory) {
-        return MockShedCall({target: target, value: 0, callData: callData});
     }
 
     /// @dev The load-bearing invariant: the shed registers, but the ID belongs to the funder's
@@ -1251,24 +1065,6 @@ contract ComposableCowPollerTest is BaseComposableCoWTest {
         assertEq(token0.balanceOf(funder), 0, "funder fully drawn down across the schedule");
     }
 
-    /// @dev Builds the bundle the PoC signs: register the schedule, approve the vault relayer, and
-    ///      create the TWAP — all authorized by the one funder signature. The relayer approval is
-    ///      part of it because the shed, not the funder, is the party that sells.
-    function _setupBundleCalls(
-        IConditionalOrder.ConditionalOrderParams memory params,
-        ComposableCowPoller.Schedule memory schedule
-    ) internal view returns (MockShedCall[] memory calls) {
-        calls = new MockShedCall[](3);
-        calls[0] = _call(address(poller), abi.encodeCall(poller.registerFromShed, (schedule)));
-        calls[1] = _call(address(token0), abi.encodeCall(token0.approve, (relayer, TWAP_PART_AMOUNT * N)));
-        calls[2] = _call(
-            address(composableCow),
-            abi.encodeCall(
-                composableCow.createWithContext, (params, currentBlockTimestampFactory, bytes(""), false)
-            )
-        );
-    }
-
     /// @dev What the poller ultimately has to produce: a part that a solver can settle. The shed is
     ///      the order owner, so `GPv2Settlement` validates every part against the shed under
     ///      ERC-1271, which the shed answers by forwarding to `ComposableCoW`. Funding a part is
@@ -1364,5 +1160,210 @@ contract ComposableCowPollerTest is BaseComposableCoWTest {
         assertEq(token0.balanceOf(funderShed), TWAP_PART_AMOUNT, "the funded part is still in the shed");
         vm.expectRevert(ComposableCoW.SingleOrderNotAuthed.selector);
         ERC1271(funderShed).isValidSignature(orderDigest, bundleBytes);
+    }
+
+    /// @dev Creates a JIT-funded TWAP: order via context, the funder funds + approves the poller,
+    ///      and the schedule is registered. Returns the order's `paramsHash`
+    ///      (`ComposableCoW.hash(params)`, the cabinet/remove key) and the appData-independent
+    ///      poller schedule key `id` (used for pollFunds/revoke).
+    function _setupSchedule()
+        internal
+        returns (IConditionalOrder.ConditionalOrderParams memory params, bytes32 paramsHash, bytes32 id)
+    {
+        params = super.createOrder(twap, SALT, abi.encode(_bundle()));
+        _createWithContext(address(safe1), params, currentBlockTimestampFactory, bytes(""), false);
+        paramsHash = composableCow.hash(params);
+
+        // Capital lives in the funder (the EOA), which approves the poller for the full notional.
+        deal(address(token0), funder, TWAP_PART_AMOUNT * N);
+        vm.prank(funder);
+        token0.approve(address(poller), TWAP_PART_AMOUNT * N);
+
+        // Register the schedule (only the funder may do this). The schedule carries the handler,
+        // the funds source, the destination, the order's `salt` (so the poller can rebuild the
+        // hash on-chain) and its `staticInput`. The key is appData-independent so the funding hook
+        // can live in the order's own appData.
+        ComposableCowPoller.Schedule memory schedule = _schedule(SALT, abi.encode(_bundle()));
+        id = _register(schedule);
+
+        assertEq(id, poller.scheduleId(schedule), "id matches the off-chain derivation");
+    }
+
+    function _register(ComposableCowPoller.Schedule memory schedule) internal returns (bytes32 id) {
+        vm.prank(schedule.funder);
+        id = poller.register(schedule);
+    }
+
+    function _revoke(ComposableCowPoller.Schedule memory schedule) internal returns (bytes32 id) {
+        vm.prank(schedule.funder);
+        return poller.revoke(schedule.handler, schedule.owner, schedule.salt);
+    }
+
+    function _revokeWithSignature(
+        ComposableCowPoller.Schedule memory schedule,
+        uint256 deadline,
+        bytes memory signature
+    ) internal returns (bytes32 id) {
+        return poller.revokeWithSignature(
+            schedule.handler, schedule.funder, schedule.owner, schedule.salt, schedule.authEpoch, deadline, signature
+        );
+    }
+
+    function _registerFromShed(ComposableCowPoller.Schedule memory schedule) internal returns (bytes32 id) {
+        vm.prank(funderShed);
+        return poller.registerFromShed(schedule);
+    }
+
+    /// @dev Signs a hook bundle as the funder, deploying the shed first so its digest can be read.
+    ///      The real factory deploys on first use in exactly the same way.
+    function _signShedCalls(MockShedCall[] memory calls, bytes32 nonce) internal returns (bytes memory) {
+        shedFactory.initializeProxy(funder);
+        return _sign(funderPrivateKey, MockCowShed(payable(funderShed)).hashToSign(calls, nonce));
+    }
+
+    function _bundle() internal view returns (TWAPOrder.Data memory) {
+        return TWAPOrder.Data({
+            sellToken: token0,
+            buyToken: token1,
+            receiver: address(0), // protocol shorthand for the Safe owner
+            partSellAmount: TWAP_PART_AMOUNT,
+            minPartLimit: LIMIT,
+            t0: 0, // resolved from the cabinet via createWithContext
+            n: N,
+            t: FREQ,
+            span: 0, // each part is valid for its full FREQ interval
+            appData: keccak256("dca.pull")
+        });
+    }
+
+    function _schedule(bytes32 salt, bytes memory staticInput)
+        internal
+        view
+        returns (ComposableCowPoller.Schedule memory)
+    {
+        return ComposableCowPoller.Schedule({
+            handler: IConditionalOrderGenerator(address(twap)),
+            authEpoch: 0,
+            funder: funder,
+            owner: address(safe1),
+            salt: salt,
+            staticInput: staticInput
+        });
+    }
+
+    function _expectedParamsHash(bytes32 salt, bytes memory staticInput) internal view returns (bytes32) {
+        return composableCow.hash(
+            IConditionalOrder.ConditionalOrderParams({
+                handler: IConditionalOrder(address(twap)),
+                salt: salt,
+                staticInput: staticInput
+            })
+        );
+    }
+
+    function _registerDigest(ComposableCowPoller.Schedule memory schedule, uint256 deadline, bytes32 domainSeparator)
+        internal
+        view
+        returns (bytes32)
+    {
+        bytes32 structHash = keccak256(
+            abi.encode(
+                poller.SCHEDULE_REGISTRATION_TYPEHASH(),
+                schedule.handler,
+                schedule.authEpoch,
+                schedule.funder,
+                schedule.owner,
+                schedule.salt,
+                keccak256(schedule.staticInput),
+                deadline
+            )
+        );
+        return keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash));
+    }
+
+    function _signRegister(ComposableCowPoller.Schedule memory schedule, uint256 deadline)
+        internal
+        view
+        returns (bytes memory)
+    {
+        return _sign(funderPrivateKey, _registerDigest(schedule, deadline, poller.domainSeparator()));
+    }
+
+    function _revokeDigest(ComposableCowPoller.Schedule memory schedule, uint256 deadline, bytes32 domainSeparator)
+        internal
+        view
+        returns (bytes32)
+    {
+        bytes32 structHash = keccak256(
+            abi.encode(
+                poller.REVOKE_TYPEHASH(),
+                schedule.handler,
+                schedule.authEpoch,
+                schedule.funder,
+                schedule.owner,
+                schedule.salt,
+                deadline
+            )
+        );
+        return keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash));
+    }
+
+    function _signRevoke(ComposableCowPoller.Schedule memory schedule, uint256 deadline)
+        internal
+        view
+        returns (bytes memory)
+    {
+        return _sign(funderPrivateKey, _revokeDigest(schedule, deadline, poller.domainSeparator()));
+    }
+
+    /// @dev The order's resolved start time `t0`, read back from the cabinet where
+    ///      `createWithContext` stored it via `CurrentBlockTimestampFactory`.
+    function _t0(bytes32 paramsHash) internal view returns (uint256) {
+        return uint256(composableCow.cabinet(address(safe1), paramsHash));
+    }
+
+    // --- registering from the funder's CowShed -----------------------------------------------
+
+    /// @dev A shed may only register schedules that fund itself, so its schedules name it as owner.
+    function _shedSchedule(bytes32 salt, bytes memory staticInput)
+        internal
+        view
+        returns (ComposableCowPoller.Schedule memory)
+    {
+        return ComposableCowPoller.Schedule({
+            handler: IConditionalOrderGenerator(address(twap)),
+            authEpoch: 0,
+            funder: funder,
+            owner: funderShed,
+            salt: salt,
+            staticInput: staticInput
+        });
+    }
+
+    /// @dev Builds the bundle the PoC signs: register the schedule, approve the vault relayer, and
+    ///      create the TWAP — all authorized by the one funder signature. The relayer approval is
+    ///      part of it because the shed, not the funder, is the party that sells.
+    function _setupBundleCalls(
+        IConditionalOrder.ConditionalOrderParams memory params,
+        ComposableCowPoller.Schedule memory schedule
+    ) internal view returns (MockShedCall[] memory calls) {
+        calls = new MockShedCall[](3);
+        calls[0] = _call(address(poller), abi.encodeCall(poller.registerFromShed, (schedule)));
+        calls[1] = _call(address(token0), abi.encodeCall(token0.approve, (relayer, TWAP_PART_AMOUNT * N)));
+        calls[2] = _call(
+            address(composableCow),
+            abi.encodeCall(
+                composableCow.createWithContext, (params, currentBlockTimestampFactory, bytes(""), false)
+            )
+        );
+    }
+
+    function _sign(uint256 privateKey, bytes32 digest) internal pure returns (bytes memory) {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(privateKey, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _call(address target, bytes memory callData) internal pure returns (MockShedCall memory) {
+        return MockShedCall({target: target, value: 0, callData: callData});
     }
 }
