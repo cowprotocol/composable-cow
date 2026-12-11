@@ -69,10 +69,6 @@ contract AaveV4PositionProtectorForkTest is Test {
     IConditionalOrder.ConditionalOrderParams internal orderParams;
     AaveV4PositionProtector internal protector;
 
-    function _newHandler() internal virtual returns (IConditionalOrder) {
-        return new AavePositionProtection();
-    }
-
     modifier onFork() {
         vm.skip(!forkEnabled);
         _;
@@ -88,7 +84,7 @@ contract AaveV4PositionProtectorForkTest is Test {
         forkEnabled = true;
 
         borrower = makeAddr("debt-first V4 borrower");
-        IConditionalOrder handler = _newHandler();
+        IConditionalOrder handler = new AavePositionProtection();
         orderParams = IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), "");
         protector = new AaveV4PositionProtector(
             handler, REGISTRY, CoWSettlement(address(SETTLEMENT)), LENDER, ROUTER, borrower, GIVER, TAKER
@@ -256,6 +252,7 @@ contract AaveV4PositionProtectorForkTest is Test {
         vm.prank(borrower);
         TAKER.approveWithdraw(address(SPOKE), WETH_ID, address(protector), WITHDRAW_CAP);
         _registerProtection(TARGET_HF, 0);
+        fill = _previewFill(SELL_LIMIT);
         fill.spent = SELL_LIMIT;
         vm.expectPartialRevert(IAavePositionProtector.PriceBelowOracleFloor.selector);
         _settle(fill);
@@ -492,11 +489,13 @@ contract AaveV4PositionProtectorForkTest is Test {
 
     function _previewFill(uint256 sellLimit) internal view returns (Fill memory fill) {
         uint256 premium = PRINCIPAL * LENDER.FLASHLOAN_PREMIUM_TOTAL() / 10_000;
-        bytes memory input = abi.encode(
-            AavePositionProtection.Quote(
-                WETH, USDC, sellLimit, PRINCIPAL + premium, keccak256("fork quote"), uint32(block.timestamp + 5 minutes)
-            )
+        uint256 generation = protector.registrationGeneration();
+        bytes memory document =
+            abi.encodePacked('{"appCode":"aave-protection-', vm.toString(generation), '","metadata":{}}');
+        AavePositionProtection.Quote memory quote = AavePositionProtection.Quote(
+            WETH, USDC, sellLimit, PRINCIPAL + premium, keccak256(document), uint32(block.timestamp + 5 minutes)
         );
+        bytes memory input = bytes.concat(abi.encode(quote, generation), document);
         (fill.order, fill.signature) =
             REGISTRY.getTradeableOrderWithSignature(address(protector), orderParams, input, new bytes32[](0));
         fill.uid = new bytes(56);

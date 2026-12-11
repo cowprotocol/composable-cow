@@ -2,6 +2,7 @@
 pragma solidity ^0.8.30;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {GPv2Order} from "cowprotocol/contracts/libraries/GPv2Order.sol";
 
 /// @notice Sells collateral to repay one borrower's Aave debt.
 /// @author CoW Foundation
@@ -44,7 +45,7 @@ interface IAavePositionProtector {
         uint64 triggerHF;
         /// @notice Token used to repay the debt.
         IERC20 debtToken;
-        /// @notice Health factor required after repayment, with 1 written as 1e18.
+        /// @notice Health factor the order must reach by its final fill, with 1 written as 1e18.
         uint64 targetHF;
         /// @notice Largest allowed discount on collateral sold, in basis points below the oracle price.
         uint16 maxOraclePriceDiscountBps;
@@ -72,7 +73,7 @@ interface IAavePositionProtector {
         uint128 flashLoanFeeBps;
     }
 
-    /// @notice The borrower owes less and reached their target health factor.
+    /// @notice A fill reduced the borrower's debt and improved their health factor.
     /// @param collateralSpent Collateral taken minus what went back to the position or wallet, in base units.
     /// @param finalHF Health factor after Aave collects repayment, with 1 written as 1e18.
     event ProtectionUsed(uint256 collateralSpent, uint256 finalHF);
@@ -108,7 +109,7 @@ interface IAavePositionProtector {
     /// @return collateralToken Token the borrower chose to sell.
     /// @return triggerHF Health factor at or below which protection can start, scaled by 1e18.
     /// @return debtToken Token used to repay the debt.
-    /// @return targetHF Minimum health factor after repayment, scaled by 1e18.
+    /// @return targetHF Minimum health factor at the final fill, scaled by 1e18.
     /// @return maxOraclePriceDiscountBps Largest allowed discount from the oracle price, in basis points.
     function config()
         external
@@ -155,5 +156,5 @@ interface IAavePositionProtector {
     function isProtectionActive() external view returns (bool);
 
     /// @notice Reports whether the handler can build an order for this borrower.
-    function isOrderEligible() external view returns (bool);
+    function isOrderEligible(GPv2Order.Data calldata order, uint256 generation) external view returns (bool);
 }

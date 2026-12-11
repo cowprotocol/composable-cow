@@ -59,49 +59,16 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         bool closed;
     }
 
-    struct Fill {
+    struct ActiveOrder {
         bytes32 digest;
-        bytes uid;
         uint32 validTo;
-        uint256 previous;
-        uint256 buyTotal;
-        uint256 sellTotal;
     }
 
     /// @notice A replacement registration invalidates every previously quoted partial signature.
     uint256 public registrationGeneration;
-    bytes32 public activePartialDigest;
-    uint32 private activePartialExpiry;
+    ActiveOrder internal activeOrder;
+    /// @notice Watchtower reads the final totals even after Settlement invalidates the remaining order.
     mapping(bytes32 digest => PartialProgress) public partialProgress;
-
-    function _retireRegistration() private {
-        if (activePartialDigest != bytes32(0)) {
-            partialProgress[activePartialDigest].closed = true;
-            SETTLEMENT.invalidateOrder(abi.encodePacked(activePartialDigest, address(this), activePartialExpiry));
-            delete activePartialDigest;
-        }
-        ++registrationGeneration;
-    }
-
-    function _hasLivePartial() internal view returns (bool) {
-        return activePartialDigest != bytes32(0) && block.timestamp < activePartialExpiry;
-    }
-
-    /// @notice A quote is valid for one registration and, after its first fill, one digest.
-    function partialOrderEligible(bytes32 digest, uint256 generation) external view returns (bool) {
-        PositionProtectionConfig memory settings = config;
-        if (
-            generation != registrationGeneration || !_isProtectionActive(settings.market, settings.expiry)
-                || partialProgress[digest].closed
-        ) return false;
-        if (activePhase == LoanPhase.Settling) return true;
-        if (activePhase != LoanPhase.Idle) return false;
-        Position memory position = _position(settings);
-        if (position.collateralBalance == 0) return false;
-        return _hasLivePartial()
-            ? digest == activePartialDigest && position.healthFactor < settings.targetHF
-            : _isInTriggerRange(position.healthFactor, settings.triggerHF);
-    }
 
     /// @notice Only the borrower can change protection.
     modifier onlyBorrower() {
@@ -169,59 +136,26 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         // Borrow at most what the position owes in this reserve.
         require(amount <= position.debt, InvalidLoan());
 
-        GPv2Trade.Data memory trade = _validateLoanOrder(settings, callbackData);
-        Fill memory fill;
-        if (trade.flags & 2 != 0) {
-            fill = _preparePartial(settings, trade, position.healthFactor);
-        } else {
-            require(
-                !_hasLivePartial() && _isInTriggerRange(position.healthFactor, settings.triggerHF),
-                IneligibleHealthFactor(position.healthFactor)
-            );
-        }
+        (GPv2Trade.Data memory trade, bytes32 digest) = _validateLoanOrder(settings, callbackData);
+        require(_canFill(settings, digest, position.healthFactor), IneligibleHealthFactor(position.healthFactor));
 
-        // The allowance must cover the most the order can sell.
-        require(trade.sellAmount <= position.allowance, InsufficientCollateralAllowance());
-
-        // The reserve must hold enough collateral for that sale.
-        require(trade.sellAmount <= position.collateralBalance, UnsupportedPosition());
+        // Rounding each fill's share down keeps the sum within the signed sell amount.
+        uint256 sellLimit = Math.mulDiv(trade.sellAmount, trade.executedAmount, trade.buyAmount);
+        require(sellLimit != 0 && sellLimit <= position.allowance, InsufficientCollateralAllowance());
+        require(sellLimit <= position.collateralBalance, UnsupportedPosition());
 
         activeSignatureHash = keccak256(trade.signature);
-
-        _takeLoan(settings, trade, amount, callbackData);
-
-        // The selected debt must fall even if the health factor improves.
-        require(_debtBalance(settings) < position.debt, DebtNotReduced());
-
-        // Check the target after Aave collects its loan.
-        uint256 finalHF = _healthFactor(settings.market);
-        if (fill.uid.length != 0) {
-            _finishPartial(fill, trade.buyAmount, trade.sellAmount, position.healthFactor, finalHF, settings.targetHF);
-        } else {
-            require(finalHF >= settings.targetHF, TargetHealthFactorMissed(finalHF));
-        }
-
-        emit ProtectionUsed(collateralSpent, finalHF);
-        delete activePhase;
-    }
-
-    function _takeLoan(
-        PositionProtectionConfig memory settings,
-        GPv2Trade.Data memory trade,
-        uint256 amount,
-        bytes calldata callbackData
-    ) private {
         // Save the starting balances to check after repayment.
         uint256 collateralBefore = _balance(settings.collateralToken, address(this));
         uint256 fundsBefore = _balance(settings.debtToken, address(this));
 
         // Save what Aave must send back.
-        bytes memory data = abi.encode(trade.sellAmount, trade.buyAmount, callbackData, fundsBefore);
+        bytes memory data = abi.encode(sellLimit, trade.executedAmount, callbackData, fundsBefore);
         expectedCallbackHash = keccak256(abi.encode(amount, keccak256(data)));
 
         // Aave calls executeOperation, which clears expectedCallbackHash before using the loan.
         activePhase = LoanPhase.InLoan;
-        FLASH_LENDER.flashLoanSimple(address(this), address(settings.debtToken), amount, data, 0);
+        FLASH_LENDER.flashLoanSimple(address(this), token, amount, data, 0);
 
         // This hash stays set if Aave skips the callback.
         require(expectedCallbackHash == bytes32(0), InvalidLoan());
@@ -230,82 +164,32 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         require(
             _balance(settings.collateralToken, address(this)) == collateralBefore
                 && _balance(settings.debtToken, address(this)) == fundsBefore
-                && settings.debtToken.allowance(address(this), address(FLASH_LENDER)) == 0,
+                && settings.debtToken.allowance(address(this), lender) == 0,
             UnexpectedTokenMovement()
         );
-    }
 
-    function _preparePartial(PositionProtectionConfig memory settings, GPv2Trade.Data memory trade, uint256 hf)
-        private
-        view
-        returns (Fill memory fill)
-    {
-        GPv2Order.Data memory order;
-        (order.kind, order.partiallyFillable, order.sellTokenBalance, order.buyTokenBalance,) =
-            GPv2Trade.extractFlags(trade.flags);
-        require(
-            order.kind == GPv2Order.KIND_BUY && trade.receiver == address(this) && trade.feeAmount == 0
-                && trade.executedAmount != 0 && trade.executedAmount <= trade.buyAmount,
-            InvalidLoan()
-        );
-        order.sellToken = OrderToken(address(settings.collateralToken));
-        order.buyToken = OrderToken(address(settings.debtToken));
-        order.receiver = trade.receiver;
-        order.sellAmount = trade.sellAmount;
-        order.buyAmount = trade.buyAmount;
-        order.validTo = trade.validTo;
-        order.appData = trade.appData;
-        fill.digest = GPv2Order.hash(order, SETTLEMENT.domainSeparator());
-        fill.uid = abi.encodePacked(fill.digest, address(this), trade.validTo);
-        fill.validTo = trade.validTo;
-        fill.previous = SETTLEMENT.filledAmount(fill.uid);
-        fill.buyTotal = trade.buyAmount;
-        fill.sellTotal = trade.sellAmount;
-        PartialProgress memory progress = partialProgress[fill.digest];
-        require(
-            !progress.closed && fill.previous == progress.filled
-                && fill.previous <= fill.buyTotal - trade.executedAmount,
-            InvalidLoan()
-        );
-        if (_hasLivePartial()) {
-            require(activePartialDigest == fill.digest && hf < settings.targetHF, IneligibleHealthFactor(hf));
-        } else {
-            require(fill.previous == 0 && _isInTriggerRange(hf, settings.triggerHF), IneligibleHealthFactor(hf));
-        }
-        trade.sellAmount = Math.min(
-            fill.sellTotal - progress.collateralSpent, Math.mulDiv(fill.sellTotal, trade.executedAmount, fill.buyTotal)
-        );
-        trade.buyAmount = trade.executedAmount;
-        require(trade.sellAmount != 0, InsufficientCollateralAllowance());
-    }
+        // Check the actual collateral debit and position after Aave collects its loan.
+        require(collateralSpent <= sellLimit, InsufficientCollateralAllowance());
+        require(_debtBalance(settings) < position.debt, DebtNotReduced());
+        uint256 finalHF = _healthFactor(settings.market);
 
-    function _finishPartial(
-        Fill memory fill,
-        uint256 piece,
-        uint256 sellCap,
-        uint256 beforeHF,
-        uint256 hf,
-        uint256 target
-    ) private {
-        PartialProgress storage progress = partialProgress[fill.digest];
-        uint256 filled = SETTLEMENT.filledAmount(fill.uid);
-        require(filled == fill.previous + piece, InvalidLoan());
-        require(
-            collateralSpent <= sellCap && progress.collateralSpent + collateralSpent <= fill.sellTotal,
-            InsufficientCollateralAllowance()
-        );
-        if (filled == fill.buyTotal) require(hf >= target, TargetHealthFactorMissed(hf));
-        else require(hf > beforeHF, IneligibleHealthFactor(hf));
-        progress.filled = filled;
+        PartialProgress storage progress = partialProgress[digest];
+        bytes memory uid = abi.encodePacked(digest, address(this), trade.validTo);
+        progress.filled += trade.executedAmount;
+        require(SETTLEMENT.filledAmount(uid) == progress.filled, InvalidLoan());
         progress.collateralSpent += collateralSpent;
-        if (hf >= target) {
+        if (finalHF >= settings.targetHF) {
             progress.closed = true;
-            delete activePartialDigest;
-            if (filled < fill.buyTotal) SETTLEMENT.invalidateOrder(fill.uid);
+            delete activeOrder;
+            if (progress.filled < trade.buyAmount) SETTLEMENT.invalidateOrder(uid);
         } else {
-            activePartialDigest = fill.digest;
-            activePartialExpiry = fill.validTo;
+            require(progress.filled < trade.buyAmount, TargetHealthFactorMissed(finalHF));
+            require(finalHF > position.healthFactor, IneligibleHealthFactor(finalHF));
+            activeOrder = ActiveOrder(digest, trade.validTo);
         }
+
+        emit ProtectionUsed(collateralSpent, finalHF);
+        delete activePhase;
     }
 
     /// @inheritdoc IAavePositionProtector
@@ -384,16 +268,18 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     }
 
     /// @inheritdoc IAavePositionProtector
-    function isOrderEligible() external view override returns (bool) {
-        // The position already passed. Settlement must still check the selected signature.
-        if (activePhase == LoanPhase.Settling) return true;
-
+    function isOrderEligible(GPv2Order.Data calldata order, uint256 generation) external view override returns (bool) {
         PositionProtectionConfig memory settings = config;
-
-        // New orders need an active rule and no loan in progress.
-        if (activePhase != LoanPhase.Idle || !_isProtectionActive(settings.market, settings.expiry)) return false;
-
-        return _position(settings).collateralBalance != 0;
+        if (generation != registrationGeneration || !_isProtectionActive(settings.market, settings.expiry)) {
+            return false;
+        }
+        bytes32 digest = GPv2Order.hash(order, SETTLEMENT.domainSeparator());
+        if (partialProgress[digest].closed) return false;
+        // The position already passed the trigger check before the flash loan.
+        if (activePhase == LoanPhase.Settling) return true;
+        if (activePhase != LoanPhase.Idle) return false;
+        Position memory position = _position(settings);
+        return position.collateralBalance != 0 && _canFill(settings, digest, position.healthFactor);
     }
 
     /// @notice Verifies a fill or previews an order between loans.
@@ -424,7 +310,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
         inputs.config = settings;
         inputs.position = _position(settings);
-        inputs.needsProtection = _isInTriggerRange(inputs.position.healthFactor, settings.triggerHF);
+        inputs.needsProtection = inputs.position.healthFactor <= settings.triggerHF;
 
         // Skip prices and fees when the adapter reports no collateral to sell.
         if (inputs.position.collateralBalance == 0) return inputs;
@@ -458,15 +344,24 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         composableCoW.create(_orderParams(), true);
     }
 
+    function _retireRegistration() private {
+        if (activeOrder.digest != bytes32(0)) {
+            partialProgress[activeOrder.digest].closed = true;
+            SETTLEMENT.invalidateOrder(abi.encodePacked(activeOrder.digest, address(this), activeOrder.validTo));
+            delete activeOrder;
+        }
+        ++registrationGeneration;
+    }
+
     /// @notice Finds our first ERC-1271 trade and checks its tokens and expiry.
-    /// @dev Our trades must use the chosen signature. Settlement rejects a second fill of the same full buy order.
     /// @param settings Config used for this loan.
     /// @param callbackData Settlement call and remaining loans from the router.
     /// @return trade Trade with the signature and amounts for this loan.
+    /// @return digest Signed order hash used by Settlement to track fills.
     function _validateLoanOrder(PositionProtectionConfig memory settings, bytes calldata callbackData)
         internal
         view
-        returns (GPv2Trade.Data memory trade)
+        returns (GPv2Trade.Data memory trade, bytes32 digest)
     {
         // The first 32 bytes give the loan count. The settlement call comes next, then the remaining loans.
         uint256 remainingLoans = uint256(bytes32(callbackData[:32]));
@@ -487,7 +382,10 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
             if (trade.signature.length <= 20 || address(bytes20(trade.signature)) != address(this)) continue;
 
             // Only ERC-1271 asks this protector to check the signature.
-            (,,,, GPv2Signing.Scheme scheme) = GPv2Trade.extractFlags(trade.flags);
+            GPv2Order.Data memory order;
+            GPv2Signing.Scheme scheme;
+            (order.kind, order.partiallyFillable, order.sellTokenBalance, order.buyTokenBalance, scheme) =
+                GPv2Trade.extractFlags(trade.flags);
             if (scheme != GPv2Signing.Scheme.Eip1271) continue;
 
             // Sell the rule's collateral token and buy its debt token.
@@ -503,7 +401,19 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
                 InvalidOrderExpiry()
             );
 
-            return trade;
+            require(
+                order.partiallyFillable && order.kind == GPv2Order.KIND_BUY && trade.receiver == address(this)
+                    && trade.feeAmount == 0 && trade.executedAmount != 0 && trade.executedAmount <= trade.buyAmount,
+                InvalidLoan()
+            );
+            order.sellToken = OrderToken(address(settings.collateralToken));
+            order.buyToken = OrderToken(address(settings.debtToken));
+            order.receiver = trade.receiver;
+            order.sellAmount = trade.sellAmount;
+            order.buyAmount = trade.buyAmount;
+            order.validTo = trade.validTo;
+            order.appData = trade.appData;
+            return (trade, GPv2Order.hash(order, SETTLEMENT.domainSeparator()));
         }
         revert InvalidLoan();
     }
@@ -561,12 +471,14 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         return IConditionalOrder.ConditionalOrderParams(HANDLER, bytes32(0), "");
     }
 
-    /// @notice Checks whether the health factor allows a fill.
-    /// @param hf Current health factor, with 1 written as 1e18.
-    /// @param triggerHF Highest health factor that permits a fill.
-    /// @return True at or below the trigger, including positions open to liquidation.
-    function _isInTriggerRange(uint256 hf, uint64 triggerHF) internal pure returns (bool) {
-        return hf <= triggerHF;
+    function _canFill(PositionProtectionConfig memory settings, bytes32 digest, uint256 hf)
+        internal
+        view
+        returns (bool)
+    {
+        return block.timestamp < activeOrder.validTo
+            ? digest == activeOrder.digest && hf < settings.targetHF
+            : hf <= settings.triggerHF;
     }
 
     /// @notice Reads the holder's current token balance.

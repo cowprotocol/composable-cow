@@ -197,8 +197,8 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         p.debt = debt;
         p.allowance = _withdrawAllowance(spoke);
 
-        // Skip the sale if the withdrawal limit is zero or the health factor is outside the trigger range.
-        if (p.allowance == 0 || (!_isInTriggerRange(p.healthFactor, config.triggerHF) && !_hasLivePartial())) return p;
+        // Only quote collateral that the borrower has approved for an eligible fill.
+        if (p.allowance == 0 || !_canFill(config, activeOrder.digest, p.healthFactor)) return p;
 
         p.collateralBalance = _collateralBalance(spoke);
         // Leave one share for rounding.

@@ -64,10 +64,6 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
     uint256 internal sellLimit;
     uint256 internal spent;
 
-    function _newHandler() internal virtual returns (IConditionalOrder) {
-        return new AavePositionProtection();
-    }
-
     modifier onFork() {
         vm.skip(address(protector) == address(0));
         _;
@@ -75,7 +71,7 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
 
     function _openPosition() internal {
         borrower = makeAddr("debt-first V3 borrower");
-        IConditionalOrder handler = _newHandler();
+        IConditionalOrder handler = new AavePositionProtection();
         orderParams = IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), "");
         protector = new AaveV3PositionProtector(
             handler,
@@ -159,16 +155,18 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
     }
 
     function _previewFill(uint256 limit) internal view returns (Fill memory fill) {
-        bytes memory input = abi.encode(
-            AavePositionProtection.Quote(
-                SettlementToken(address(weth)),
-                SettlementToken(address(usdc)),
-                limit,
-                buyAmount,
-                bytes32(0),
-                uint32(block.timestamp + 5 minutes)
-            )
+        uint256 generation = protector.registrationGeneration();
+        bytes memory document =
+            abi.encodePacked('{"appCode":"aave-protection-', vm.toString(generation), '","metadata":{}}');
+        AavePositionProtection.Quote memory quote = AavePositionProtection.Quote(
+            SettlementToken(address(weth)),
+            SettlementToken(address(usdc)),
+            limit,
+            buyAmount,
+            keccak256(document),
+            uint32(block.timestamp + 5 minutes)
         );
+        bytes memory input = bytes.concat(abi.encode(quote, generation), document);
         (fill.order, fill.signature) =
             REGISTRY.getTradeableOrderWithSignature(address(protector), orderParams, input, new bytes32[](0));
         fill.uid = new bytes(GPv2Order.UID_LENGTH);
@@ -343,6 +341,7 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         vm.prank(borrower);
         aWeth.approve(address(protector), sellLimit + 10);
         _registerProtection(TARGET_HF, 0);
+        fill = _previewFill(sellLimit);
         fill.spent = sellLimit;
         vm.expectPartialRevert(IAavePositionProtector.PriceBelowOracleFloor.selector);
         _settle(fill);
@@ -373,9 +372,10 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
 
         vm.prank(borrower);
         aWeth.approve(address(protector), debit);
+        // A higher allowance cannot raise the signed order's collateral limit.
+        vm.expectRevert(IAavePositionProtector.InsufficientCollateralAllowance.selector);
         _settle(fill);
-        assertEq(supplied - aWeth.balanceOf(borrower), debit);
-        assertEq(aWeth.allowance(borrower, address(protector)), 0);
+        assertEq(aWeth.balanceOf(borrower), supplied);
     }
 
     function test_success_unsoldCollateralGoesToWalletWhenReserveCannotTakeIt() external onFork {
@@ -552,7 +552,6 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         vm.prank(pool.ADDRESSES_PROVIDER().getPoolConfigurator());
         pool.setConfiguration(address(usdc), reserve);
 
-        assertTrue(protector.isOrderEligible());
         Fill memory fill = _previewFill(sellLimit);
 
         vm.expectRevert(Errors.FlashloanDisabled.selector);

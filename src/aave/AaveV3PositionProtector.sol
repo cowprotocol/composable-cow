@@ -195,8 +195,8 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         p.debt = debt;
         p.allowance = aToken.allowance(account, address(this));
 
-        // The sale needs an aToken approval and a health factor at or below the borrower's trigger.
-        if (p.allowance == 0 || (!_isInTriggerRange(p.healthFactor, config.triggerHF) && !_hasLivePartial())) return p;
+        // Only quote collateral that the borrower has approved for an eligible fill.
+        if (p.allowance == 0 || !_canFill(config, activeOrder.digest, p.healthFactor)) return p;
 
         // Allow for the cost of one extra share when quoting how much collateral the borrower can sell.
         p.collateralBalance = _balance(aToken, account);

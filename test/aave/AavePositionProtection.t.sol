@@ -12,6 +12,8 @@ import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol
 contract AavePositionProtectionTest is Test {
     uint256 internal constant DEFAULT_SELL_AMOUNT = 1 ether;
     uint256 internal constant DEFAULT_BUY_AMOUNT = 1e6;
+    uint256 internal constant GENERATION = 11;
+    bytes internal constant DOCUMENT = '{"appCode":"aave-protection-11","metadata":{}}';
 
     AavePositionProtection internal handler;
     address internal protector;
@@ -55,20 +57,51 @@ contract AavePositionProtectionTest is Test {
     }
 
     function test_revertWhen_PollTryNextBlock_protectorRejectsQuote() external {
-        _mockProtectorEligibility(false);
+        bytes memory input = bytes.concat(abi.encode(_defaultQuote(), GENERATION), DOCUMENT);
+        GPv2Order.Data memory order = handler.getTradeableOrder(protector, address(0), 0, "", input);
+        vm.mockCall(
+            protector, abi.encodeCall(IAavePositionProtector.isOrderEligible, (order, GENERATION)), abi.encode(false)
+        );
         vm.expectRevert(abi.encodeWithSelector(IConditionalOrder.PollTryNextBlock.selector, "position ineligible"));
-        handler.getTradeableOrder(protector, address(0), 0, "", abi.encode(_defaultQuote()));
+        handler.getTradeableOrder(protector, address(0), 0, "", input);
     }
 
-    function test_fuzz_success_buildsFullBuyOrderFromQuote(AavePositionProtection.Quote memory quote) external {
+    function testFuzz_rejectsQuoteWithoutDocument(uint256 length) external {
+        bytes memory input = new bytes(bound(length, 1, 7 * 32));
+        vm.expectRevert(
+            abi.encodeWithSelector(IConditionalOrder.OrderNotValid.selector, "invalid partial quote length")
+        );
+        handler.getTradeableOrder(protector, address(0), 0, "", input);
+    }
+
+    function test_rejectsNewGenerationWithOldDocument() external {
+        bytes memory input = bytes.concat(abi.encode(_defaultQuote(), GENERATION + 1), DOCUMENT);
+        vm.expectRevert(
+            abi.encodeWithSelector(IConditionalOrder.OrderNotValid.selector, "different registration app data")
+        );
+        handler.getTradeableOrder(protector, address(0), 0, "", input);
+    }
+
+    function test_rejectsDifferentDocumentWithOldHash() external {
+        bytes memory input = bytes.concat(abi.encode(_defaultQuote(), GENERATION), DOCUMENT, bytes(" "));
+        vm.expectRevert(
+            abi.encodeWithSelector(IConditionalOrder.OrderNotValid.selector, "different registration app data")
+        );
+        handler.getTradeableOrder(protector, address(0), 0, "", input);
+    }
+
+    function test_fuzz_success_buildsPartiallyFillableBuyFromQuote(AavePositionProtection.Quote memory quote)
+        external
+    {
         vm.assume(
             address(quote.sellToken) != address(0) && address(quote.buyToken) != address(0)
                 && quote.sellToken != quote.buyToken
         );
         vm.assume(quote.sellAmount != 0 && quote.buyAmount != 0);
 
-        bytes memory encodedQuote = abi.encode(quote);
-        vm.expectCall(protector, abi.encodeCall(IAavePositionProtector.isOrderEligible, ()));
+        vm.assume(quote.validTo > block.timestamp);
+        quote.appData = keccak256(DOCUMENT);
+        bytes memory encodedQuote = bytes.concat(abi.encode(quote, GENERATION), DOCUMENT);
         GPv2Order.Data memory order = handler.getTradeableOrder(protector, makeAddr("sender"), 0, "", encodedQuote);
 
         assertEq(address(order.sellToken), address(quote.sellToken));
@@ -81,20 +114,22 @@ contract AavePositionProtectionTest is Test {
         assertEq(order.validTo, quote.validTo);
         assertEq(order.buyTokenBalance, GPv2Order.BALANCE_ERC20);
         assertEq(order.sellTokenBalance, GPv2Order.BALANCE_ERC20);
-        assertFalse(order.partiallyFillable);
+        assertTrue(order.partiallyFillable);
         assertEq(order.appData, quote.appData);
     }
 
     /// @notice Checks that an invalid quote takes precedence over a Protector rejection.
     function _assertInvalidQuoteTakesPrecedence(AavePositionProtection.Quote memory quote) internal {
         _mockProtectorEligibility(false);
-        vm.expectRevert(abi.encodeWithSelector(IConditionalOrder.OrderNotValid.selector, "invalid repayment quote"));
-        handler.getTradeableOrder(protector, address(0), 0, "", abi.encode(quote));
+        vm.expectRevert(abi.encodeWithSelector(IConditionalOrder.OrderNotValid.selector, "invalid partial quote"));
+        handler.getTradeableOrder(protector, address(0), 0, "", bytes.concat(abi.encode(quote, GENERATION), DOCUMENT));
     }
 
     /// @notice Sets the Protector's response to eligibility checks.
     function _mockProtectorEligibility(bool eligible) internal {
-        vm.mockCall(protector, abi.encodeCall(IAavePositionProtector.isOrderEligible, ()), abi.encode(eligible));
+        vm.mockCall(
+            protector, abi.encodeWithSelector(IAavePositionProtector.isOrderEligible.selector), abi.encode(eligible)
+        );
     }
 
     /// @notice Returns a valid quote using the default tokens, amounts, app data, and expiry.
@@ -113,7 +148,7 @@ contract AavePositionProtectionTest is Test {
             buyToken: IERC20(address(2)),
             sellAmount: sellAmount,
             buyAmount: buyAmount,
-            appData: keccak256("quote"),
+            appData: keccak256(DOCUMENT),
             validTo: 3600
         });
     }
