@@ -225,7 +225,7 @@ contract AaveV4PositionProtectorForkTest is Test {
         _settle(fill);
     }
 
-    function test_revertWhen_InvalidOrderExpiry_orderOutlivesRuleOrExpiresNow() external onFork {
+    function test_revertWhen_InvalidOrderExpiry_orderOutlivesConfigOrExpiresNow() external onFork {
         Fill memory fill = _previewFill(SELL_LIMIT);
         vm.prank(borrower);
         protector.registerProtection(

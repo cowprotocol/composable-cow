@@ -49,19 +49,19 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         PROVIDER_REGISTRY = providerRegistry_;
     }
 
-    /// @notice Sets the borrower's protection rule. The borrower can supply collateral and approve its aTokens later.
-    /// @param settings The Pool, collateral and debt assets, health factor limits, price discount and expiry.
-    function registerProtection(PositionProtectionConfig calldata settings) external onlyBorrower whenIdle {
+    /// @notice Sets the borrower's protection config. The borrower can supply collateral and approve its aTokens later.
+    /// @param newConfig The Pool, collateral and debt assets, health factor limits, price discount and expiry.
+    function registerProtection(PositionProtectionConfig calldata newConfig) external onlyBorrower whenIdle {
         // A registered Aave market must identify this Pool as its own.
-        IPool pool = IPool(settings.market);
+        IPool pool = IPool(newConfig.market);
         require(_isRegisteredPool(pool), UnsupportedPosition());
 
         // Both assets must be listed. We use the aToken to withdraw collateral and the variable debt token to read debt.
-        IERC20 aToken = _aToken(pool, settings.collateralToken);
-        IERC20 variableDebtToken = _variableDebtToken(pool, settings.debtToken);
+        IERC20 aToken = _aToken(pool, newConfig.collateralToken);
+        IERC20 variableDebtToken = _variableDebtToken(pool, newConfig.debtToken);
         require(address(aToken) != address(0) && address(variableDebtToken) != address(0), UnsupportedPosition());
 
-        _registerProtection(settings);
+        _registerProtection(newConfig);
     }
 
     /// @inheritdoc BaseAavePositionProtector
@@ -149,15 +149,15 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
 
     /// @inheritdoc BaseAavePositionProtector
     function _position(PositionProtectionConfig memory config) internal view override returns (Position memory p) {
-        // Aave can replace the Pool or remove its provider after the borrower registers a rule.
+        // Aave can replace the Pool or remove its provider after the borrower registers a config.
         IPool pool = IPool(config.market);
         if (!_isRegisteredPool(pool)) {
-            // Keep the rule above its trigger. A health factor of zero would trigger protection.
+            // Keep the config above its trigger. A health factor of zero would trigger protection.
             p.healthFactor = type(uint256).max;
             return p;
         }
 
-        // Return the borrower's health factor even if the checks below rule out a sale.
+        // Return the borrower's health factor even if the checks below prevent a sale.
         p.healthFactor = _healthFactor(address(pool));
 
         // Aave accepts repayments on a frozen debt reserve as long as it is listed, active and unpaused.

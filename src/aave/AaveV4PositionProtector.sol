@@ -58,14 +58,14 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         TAKER = taker_;
     }
 
-    /// @notice Saves the borrower's rule for this pair.
+    /// @notice Saves the borrower's config for this pair.
     /// @param spoke Where the borrower holds the position.
     /// @param collateralId ID of the reserve to sell from.
     /// @param debtId ID of the reserve to repay.
-    /// @param triggerHF Protection can start at or below this account health factor (1 is written as 1e18).
-    /// @param targetHF Lowest account health factor allowed after the sale (1 is written as 1e18).
+    /// @param triggerHF Each fill requires a health factor at or below this value (1 is written as 1e18).
+    /// @param targetHF Minimum health factor after the final fill (1 is written as 1e18).
     /// @param maxOraclePriceDiscountBps How far below the oracle price the sale can go, in basis points.
-    /// @param expiry Unix time when the rule ends, or zero to keep it open.
+    /// @param expiry Unix time when the config ends, or zero to keep it open.
     function registerProtection(
         ISpoke spoke,
         uint256 collateralId,
@@ -78,18 +78,15 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         // The borrower must approve both managers, and both must accept this Spoke.
         require(_managerEnabled(spoke, address(GIVER)) && _managerEnabled(spoke, address(TAKER)), UnsupportedPosition());
 
+        // Read both tokens before replacing the stored reserve IDs.
+        IERC20 collateralToken = IERC20(_reserve(spoke, collateralId).underlying);
+        IERC20 debtToken = IERC20(_reserve(spoke, debtId).underlying);
         collateralReserveId = collateralId;
         debtReserveId = debtId;
 
         _registerProtection(
             PositionProtectionConfig(
-                address(spoke),
-                expiry,
-                IERC20(_reserve(spoke, collateralId).underlying),
-                triggerHF,
-                IERC20(_reserve(spoke, debtId).underlying),
-                targetHF,
-                maxOraclePriceDiscountBps
+                address(spoke), expiry, collateralToken, triggerHF, debtToken, targetHF, maxOraclePriceDiscountBps
             )
         );
     }

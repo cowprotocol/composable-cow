@@ -222,11 +222,11 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
     }
 
     function test_success_protectsPositionThatStartsBelowLiquidationThreshold() external onFork {
-        IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
-        settings.triggerHF = 1.1 ether;
-        settings.targetHF = 1.4 ether;
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
+        config.triggerHF = 1.1 ether;
+        config.targetHF = 1.4 ether;
         vm.prank(borrower);
-        protector.registerProtection(settings);
+        protector.registerProtection(config);
 
         // Lower the WETH price until the real Pool reports a liquidatable position.
         address oracle = pool.ADDRESSES_PROVIDER().getPriceOracle();
@@ -250,15 +250,15 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         assertEq(SETTLEMENT.filledAmount(fill.uid), fill.order.buyAmount);
         assertApproxEqAbs(quote.position.debt - variableUsdc.balanceOf(borrower), principal, 2);
         (,,,,, uint256 hf) = pool.getUserAccountData(borrower);
-        assertGe(hf, settings.targetHF);
+        assertGe(hf, config.targetHF);
     }
 
-    function test_revertWhen_BorrowerOnly_otherCallerCannotReplaceRule() external onFork {
-        IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
-        settings.expiry = uint32(block.timestamp + 1 days);
+    function test_revertWhen_BorrowerOnly_otherCallerCannotReplaceConfig() external onFork {
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
+        config.expiry = uint32(block.timestamp + 1 days);
 
         vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
-        protector.registerProtection(settings);
+        protector.registerProtection(config);
 
         assertEq(protector.quoteInputs().config.expiry, 0);
     }
@@ -313,12 +313,12 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         _settle(fill);
     }
 
-    function test_revertWhen_InvalidOrderExpiry_orderOutlivesRuleOrExpiresNow() external onFork {
+    function test_revertWhen_InvalidOrderExpiry_orderOutlivesConfigOrExpiresNow() external onFork {
         Fill memory fill = _previewFill(sellLimit);
-        IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
-        settings.expiry = fill.order.validTo - 1;
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
+        config.expiry = fill.order.validTo - 1;
         vm.prank(borrower);
-        protector.registerProtection(settings);
+        protector.registerProtection(config);
 
         vm.expectRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
         _settle(fill);
@@ -480,17 +480,17 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
     }
 
     function test_revertWhen_UnsupportedPosition_eitherReserveIsUnlisted() external onFork {
-        IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
         IERC20 unlisted = IERC20(makeAddr("unlisted token"));
-        settings.collateralToken = unlisted;
+        config.collateralToken = unlisted;
         vm.startPrank(borrower);
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
-        protector.registerProtection(settings);
+        protector.registerProtection(config);
 
-        settings.collateralToken = weth;
-        settings.debtToken = unlisted;
+        config.collateralToken = weth;
+        config.debtToken = unlisted;
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
-        protector.registerProtection(settings);
+        protector.registerProtection(config);
         vm.stopPrank();
     }
 
