@@ -155,5 +155,5 @@ interface IAavePositionProtector {
     function isProtectionActive() external view returns (bool);
 
     /// @notice Reports whether the handler can build an order for this borrower.
-    function isOrderEligible() external view returns (bool);
+    function isProtectionNeeded() external view returns (bool);
 }

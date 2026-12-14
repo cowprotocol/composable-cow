@@ -15,7 +15,7 @@ import {
 import {ComposableCoW} from "../../src/ComposableCoW.sol";
 import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
 import {IConditionalOrder} from "../../src/interfaces/IConditionalOrder.sol";
-import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol";
+import {AavePositionProtectionHandler} from "../../src/types/AavePositionProtectionHandler.sol";
 import {ConditionalOrdersUtilsLib} from "../../src/types/ConditionalOrdersUtilsLib.sol";
 import {CoWSettlement} from "../../src/vendored/CoWSettlement.sol";
 import {IAaveFlashLender} from "../../src/vendored/IAaveFlashLender.sol";
@@ -52,7 +52,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     bytes32 internal constant DEFAULT_APP_DATA = bytes32(0);
     bytes32 internal constant OTHER_APP_DATA = keccak256("another quote");
 
-    AavePositionProtection internal immutable HANDLER = new AavePositionProtection();
+    AavePositionProtectionHandler internal immutable HANDLER = new AavePositionProtectionHandler();
     address internal immutable BORROWER = makeAddr("borrower");
 
     ComposableCoW internal registry;
@@ -497,8 +497,8 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     }
 
     function _quote(bytes32 appData) internal view returns (GPv2Order.Data memory order, bytes memory signature) {
-        AavePositionProtection.Quote memory quote =
-            AavePositionProtection.Quote(token0, token1, SELL_LIMIT, BUY_AMOUNT, appData, ORDER_VALID_TO);
+        AavePositionProtectionHandler.Quote memory quote =
+            AavePositionProtectionHandler.Quote(token0, token1, SELL_LIMIT, BUY_AMOUNT, appData, ORDER_VALID_TO);
         return registry.getTradeableOrderWithSignature(
             address(protector),
             IConditionalOrder.ConditionalOrderParams(HANDLER, 0, ""),
