@@ -225,13 +225,14 @@ contract AaveV4PositionProtectorForkTest is Test {
         _settle(fill);
     }
 
-    function test_revertWhen_InvalidOrderExpiry_orderOutlivesRuleOrExpiresNow() external onFork {
+    function test_revertWhen_InvalidOrderExpiry_orderOutlivesConfigOrExpiresNow() external onFork {
         Fill memory fill = _previewFill(SELL_LIMIT);
         vm.prank(borrower);
         protector.registerProtection(
             SPOKE, WETH_ID, USDC_ID, TRIGGER_HF, TARGET_HF, DISCOUNT_BPS, fill.order.validTo - 1
         );
 
+        assertFalse(protector.isOrderEligible(fill.order));
         vm.expectRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
         _settle(fill);
 
@@ -252,7 +253,6 @@ contract AaveV4PositionProtectorForkTest is Test {
         vm.prank(borrower);
         TAKER.approveWithdraw(address(SPOKE), WETH_ID, address(protector), WITHDRAW_CAP);
         _registerProtection(TARGET_HF, 0);
-        fill = _previewFill(SELL_LIMIT);
         fill.spent = SELL_LIMIT;
         vm.expectPartialRevert(IAavePositionProtector.PriceBelowOracleFloor.selector);
         _settle(fill);
@@ -279,7 +279,6 @@ contract AaveV4PositionProtectorForkTest is Test {
         // With the cap restored, one wei still cannot buy a supply share.
         assertTrue(vm.revertToState(snapshot));
         _registerProtection(TRIGGER_HF + 1, 1000);
-        fill = _previewFill(SELL_LIMIT);
         fill.spent = SELL_LIMIT - 1;
         _settle(fill);
         assertEq(WETH.balanceOf(borrower) - beforeRefund, 1);
@@ -489,15 +488,12 @@ contract AaveV4PositionProtectorForkTest is Test {
 
     function _previewFill(uint256 sellLimit) internal view returns (Fill memory fill) {
         uint256 premium = PRINCIPAL * LENDER.FLASHLOAN_PREMIUM_TOTAL() / 10_000;
-        uint256 generation = protector.registrationGeneration();
-        bytes memory document =
-            abi.encodePacked('{"appCode":"aave-protection-', vm.toString(generation), '","metadata":{}}');
         AavePositionProtection.Quote memory quote = AavePositionProtection.Quote(
-            WETH, USDC, sellLimit, PRINCIPAL + premium, keccak256(document), uint32(block.timestamp + 5 minutes)
+            WETH, USDC, sellLimit, PRINCIPAL + premium, bytes32(0), uint32(block.timestamp + 5 minutes)
         );
-        bytes memory input = bytes.concat(abi.encode(quote, generation), document);
-        (fill.order, fill.signature) =
-            REGISTRY.getTradeableOrderWithSignature(address(protector), orderParams, input, new bytes32[](0));
+        (fill.order, fill.signature) = REGISTRY.getTradeableOrderWithSignature(
+            address(protector), orderParams, abi.encode(quote), new bytes32[](0)
+        );
         fill.uid = new bytes(56);
         GPv2Order.packOrderUidParams(
             fill.uid, GPv2Order.hash(fill.order, SETTLEMENT.domainSeparator()), address(protector), fill.order.validTo

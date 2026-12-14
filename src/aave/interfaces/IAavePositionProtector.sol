@@ -17,7 +17,7 @@ interface IAavePositionProtector {
         Settling
     }
 
-    /// @notice Aave balances and settings for a sale.
+    /// @notice Aave balances and config for a sale.
     struct Position {
         /// @notice Debt still owed, in debt token base units.
         uint256 debt;
@@ -55,7 +55,7 @@ interface IAavePositionProtector {
     struct PositionQuoteData {
         /// @notice Health factor at or below the trigger, even if a sale is unavailable.
         bool needsProtection;
-        /// @notice Current rule, or an empty config for a missing or expired rule.
+        /// @notice Current config, or an empty config for a missing or expired config.
         PositionProtectionConfig config;
         /// @notice Aave balances, health factor and amount approved for withdrawal.
         Position position;
@@ -80,11 +80,11 @@ interface IAavePositionProtector {
 
     /// @notice A required address was zero.
     error InvalidDeployment();
-    /// @notice Only the borrower can register, change or cancel a rule.
+    /// @notice Only the borrower can register, change or cancel a config.
     error BorrowerOnly();
-    /// @notice The rule is missing, expired, locked or invalid.
-    error InvalidRule();
-    /// @notice The order has expired or would stay open past the rule's expiry.
+    /// @notice The config is missing, expired, locked or invalid.
+    error InvalidConfig();
+    /// @notice The order has expired or would stay open past the config's expiry.
     error InvalidOrderExpiry();
     /// @notice Unsupported token pair or too little collateral for the sale.
     error UnsupportedPosition();
@@ -103,9 +103,9 @@ interface IAavePositionProtector {
     /// @notice Unexpected balance or allowance during settlement or repayment.
     error UnexpectedTokenMovement();
 
-    /// @notice Returns the borrower's saved rule, even after expiry.
-    /// @return market V3 Pool or V4 Spoke, or zero if no rule is registered.
-    /// @return expiry Unix time when the rule ends, or zero for no expiry.
+    /// @notice Returns the borrower's saved config, even after expiry.
+    /// @return market V3 Pool or V4 Spoke, or zero if no config is registered.
+    /// @return expiry Unix time when the config ends, or zero for no expiry.
     /// @return collateralToken Token the borrower chose to sell.
     /// @return triggerHF Health factor at or below which protection can start, scaled by 1e18.
     /// @return debtToken Token used to repay the debt.
@@ -125,11 +125,11 @@ interface IAavePositionProtector {
         );
 
     /// @notice Checks the token pair and trigger with one read of the position.
-    /// @return inputs Rule and position, plus prices and loan terms when a sale is possible.
+    /// @return inputs Config and position, plus prices and loan terms when a sale is possible.
     function quoteInputs() external view returns (PositionQuoteData memory inputs);
 
-    /// @notice Clears the rule and its CoW order, even after expiry or cancellation.
-    /// @dev A new rule can allow an old order that still qualifies and has time left.
+    /// @notice Clears the config and its CoW order, even after expiry or cancellation.
+    /// @dev Updating the config retires the active order. An unfilled quote can qualify under a later config.
     function cancel() external;
 
     /// @notice Uses Aave's loan to pay down debt, settle the trade and approve repayment.
@@ -151,10 +151,10 @@ interface IAavePositionProtector {
     function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData)
         external;
 
-    /// @notice Checks whether the borrower has a current rule.
-    /// @return True if the rule is registered and has not expired.
+    /// @notice Checks whether the borrower has a current config.
+    /// @return True if the config is registered and has not expired.
     function isProtectionActive() external view returns (bool);
 
     /// @notice Reports whether the handler can build an order for this borrower.
-    function isOrderEligible(GPv2Order.Data calldata order, uint256 generation) external view returns (bool);
+    function isOrderEligible(GPv2Order.Data calldata order) external view returns (bool);
 }

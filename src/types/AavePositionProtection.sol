@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0
 pragma solidity ^0.8.30;
 
-import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 import {IAavePositionProtector} from "../aave/interfaces/IAavePositionProtector.sol";
 import {GPv2Order} from "cowprotocol/contracts/libraries/GPv2Order.sol";
 import {IERC20} from "cowprotocol/contracts/interfaces/IERC20.sol";
@@ -37,24 +36,17 @@ contract AavePositionProtection is BaseConditionalOrder {
     {
         // Watchtower must supply a quote.
         if (offchainInput.length == 0) revert IConditionalOrder.PollTryNextBlock("repayment quote required");
-        require(offchainInput.length > 7 * 32, IConditionalOrder.OrderNotValid("invalid partial quote length"));
+        require(offchainInput.length >= 6 * 32, IConditionalOrder.OrderNotValid("invalid quote length"));
 
-        (Quote memory quote, uint256 generation) = abi.decode(offchainInput, (Quote, uint256));
+        Quote memory quote = abi.decode(offchainInput, (Quote));
         require(
             address(quote.sellToken) != address(0) && address(quote.buyToken) != address(0)
                 && quote.sellToken != quote.buyToken && quote.sellAmount != 0 && quote.buyAmount != 0
                 && quote.validTo > block.timestamp,
-            IConditionalOrder.OrderNotValid("invalid partial quote")
-        );
-        // The signed app data binds this order to one registration, including unfilled quotes.
-        bytes calldata document = offchainInput[7 * 32:];
-        bytes memory prefix = abi.encodePacked('{"appCode":"aave-protection-', Strings.toString(generation), '",');
-        require(
-            document.length >= prefix.length && keccak256(document[:prefix.length]) == keccak256(prefix)
-                && keccak256(document) == quote.appData,
-            IConditionalOrder.OrderNotValid("different registration app data")
+            IConditionalOrder.OrderNotValid("invalid quote")
         );
 
+        // The same BUY can settle in one trade or several smaller trades.
         order = GPv2Order.Data({
             sellToken: quote.sellToken,
             buyToken: quote.buyToken,
@@ -70,8 +62,9 @@ contract AavePositionProtection is BaseConditionalOrder {
             buyTokenBalance: GPv2Order.BALANCE_ERC20
         });
 
+        // Check the current position and whether this order can start or continue.
         require(
-            IAavePositionProtector(owner).isOrderEligible(order, generation),
+            IAavePositionProtector(owner).isOrderEligible(order),
             IConditionalOrder.PollTryNextBlock("position ineligible")
         );
     }

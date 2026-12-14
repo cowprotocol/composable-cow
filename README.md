@@ -156,11 +156,11 @@ Each Protector owns a standing CoW order for one borrower. The borrower can regi
 2. When the health factor is at or below the trigger, Watchtower reads `quoteInputs()` and submits one partially fillable BUY. The order fixes the total debt tokens to buy and the maximum collateral to spend. It can settle in one transaction or several.
 3. For each fill, the solver requests a flash loan for that piece. The Protector repays the borrower's debt and sells up to that piece's share of the signed collateral limit to cover the loan and fee.
 4. After Aave collects the loan, the selected debt must be lower. If the position still needs protection, its health factor must have improved and the order must have a remainder. Only that same order can continue above the trigger.
-5. When a fill reaches the target, the Protector closes any remainder. The standing rule stays active. The borrower can edit or cancel between fills, which retires quotes from the previous registration.
+5. When a fill reaches the target, the Protector closes any remainder. The standing config stays active. Editing or cancelling it invalidates the active order’s remainder. An unfilled quote can still execute if it meets the current config when the fill starts.
 
 An order can expire before reaching the target. Watchtower can quote a fresh order when the position meets the trigger again. The borrower can also revoke their withdrawal allowance.
 
-In Watchtower, set `aavePartialProtectionHandler` to the deployed `AavePositionProtection` address so it sends the registration and signed app-data document with each quote.
+Watchtower sends the six fields of `AavePositionProtection.Quote`. A solver can fill the entire BUY in one transaction by setting `executedAmount` to the signed `buyAmount`.
 
 ## Aave V4 position protection
 
