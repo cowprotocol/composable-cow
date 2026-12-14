@@ -28,8 +28,8 @@ contract MockBaseAavePositionProtector is BaseAavePositionProtector {
         address borrower
     ) BaseAavePositionProtector(handler, registry, settlement, lender, router, borrower) {}
 
-    function registerProtection(PositionProtectionConfig calldata settings) external onlyBorrower whenIdle {
-        _registerProtection(settings);
+    function registerProtection(PositionProtectionConfig calldata newConfig) external onlyBorrower whenIdle {
+        _registerProtection(newConfig);
     }
 
     function setDebt(uint256 amount) external {
@@ -57,13 +57,18 @@ contract MockBaseAavePositionProtector is BaseAavePositionProtector {
         debtDecimals = debtTokenDecimals;
     }
 
-    function _position(PositionProtectionConfig memory settings) internal view override returns (Position memory p) {
+    function _position(PositionProtectionConfig memory currentConfig)
+        internal
+        view
+        override
+        returns (Position memory p)
+    {
         p.debt = debt;
         p.healthFactor = healthFactor;
-        p.allowance = settings.collateralToken.allowance(BORROWER, address(this));
+        p.allowance = currentConfig.collateralToken.allowance(BORROWER, address(this));
 
-        if (p.allowance != 0 && p.debt != 0 && _isInTriggerRange(p.healthFactor, settings.triggerHF)) {
-            p.collateralBalance = settings.collateralToken.balanceOf(BORROWER);
+        if (p.allowance != 0 && p.debt != 0 && _isInTriggerRange(p.healthFactor, currentConfig.triggerHF)) {
+            p.collateralBalance = currentConfig.collateralToken.balanceOf(BORROWER);
         }
     }
 
@@ -84,27 +89,27 @@ contract MockBaseAavePositionProtector is BaseAavePositionProtector {
         return (collateralPrice, debtPrice, collateralDecimals, debtDecimals);
     }
 
-    function _repayPositionDebt(PositionProtectionConfig memory settings, uint256 amount) internal override {
+    function _repayPositionDebt(PositionProtectionConfig memory currentConfig, uint256 amount) internal override {
         debt -= amount;
         healthFactor = healthFactorAfterRepayment;
-        require(settings.debtToken.transfer(address(FLASH_LENDER), amount + repaymentFee));
+        require(currentConfig.debtToken.transfer(address(FLASH_LENDER), amount + repaymentFee));
     }
 
-    function _withdrawCollateral(PositionProtectionConfig memory settings, uint256 amount)
+    function _withdrawCollateral(PositionProtectionConfig memory currentConfig, uint256 amount)
         internal
         override
         returns (uint256)
     {
-        require(settings.collateralToken.transferFrom(BORROWER, address(this), amount));
+        require(currentConfig.collateralToken.transferFrom(BORROWER, address(this), amount));
         return amount;
     }
 
-    function _refundUnusedCollateral(PositionProtectionConfig memory settings, uint256 amount)
+    function _refundUnusedCollateral(PositionProtectionConfig memory currentConfig, uint256 amount)
         internal
         override
         returns (uint256)
     {
-        require(settings.collateralToken.transfer(BORROWER, amount));
+        require(currentConfig.collateralToken.transfer(BORROWER, amount));
         return amount;
     }
 }
