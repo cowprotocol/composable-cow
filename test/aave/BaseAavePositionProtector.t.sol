@@ -146,37 +146,37 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         _fill(quotedTrades);
     }
 
-    function test_revertWhen_InvalidRule_marketIsZero() external {
-        IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
-        settings.market = address(0);
+    function test_revertWhen_InvalidConfig_marketIsZero() external {
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
+        config.market = address(0);
 
         vm.prank(BORROWER);
-        vm.expectRevert(IAavePositionProtector.InvalidRule.selector);
-        protector.registerProtection(settings);
+        vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
+        protector.registerProtection(config);
 
         assertEq(protector.quoteInputs().config.market, address(this));
     }
 
     function test_revertWhen_BorrowerOnly_otherAccountChangesProtection() external {
-        IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
 
         vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
-        protector.registerProtection(settings);
+        protector.registerProtection(config);
 
         vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
         protector.cancel();
     }
 
     function test_revertWhen_UnsupportedPosition_tokensAreIdentical() external {
-        IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
-        settings.debtToken = settings.collateralToken;
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
+        config.debtToken = config.collateralToken;
 
         vm.prank(BORROWER);
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
-        protector.registerProtection(settings);
+        protector.registerProtection(config);
     }
 
-    function test_success_cancelDeactivatesRuleWithoutExpiry() external {
+    function test_success_cancelDeactivatesConfigWithoutExpiry() external {
         vm.prank(BORROWER);
         protector.cancel();
 
@@ -186,18 +186,18 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     }
 
     function test_success_cancelRemovesExpiredRegistration() external {
-        IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
-        settings.expiry = uint32(block.timestamp + 1 seconds);
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
+        config.expiry = uint32(block.timestamp + 1 seconds);
         bytes32 key = registry.hash(IConditionalOrder.ConditionalOrderParams(HANDLER, 0, ""));
         vm.prank(BORROWER);
-        protector.registerProtection(settings);
+        protector.registerProtection(config);
         assertTrue(protector.isProtectionActive());
-        vm.warp(settings.expiry);
+        vm.warp(config.expiry);
 
         // The config has expired, but the registry still holds the order.
         (address market, uint32 expiry, OZToken collateral,, OZToken debt,,) = protector.config();
-        assertEq(market, settings.market);
-        assertEq(expiry, settings.expiry);
+        assertEq(market, config.market);
+        assertEq(expiry, config.expiry);
         assertEq(address(collateral), address(token0));
         assertEq(address(debt), address(token1));
         assertFalse(protector.isProtectionActive());
@@ -212,10 +212,10 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         assertFalse(registry.singleOrders(address(protector), key));
     }
 
-    function test_revertWhen_InvalidRule_borrowerCancelsAfterQuote() external {
+    function test_revertWhen_InvalidConfig_borrowerCancelsAfterQuote() external {
         vm.prank(BORROWER);
         protector.cancel();
-        _expectFillRevert(IAavePositionProtector.InvalidRule.selector);
+        _expectFillRevert(IAavePositionProtector.InvalidConfig.selector);
     }
 
     function test_revertWhen_InvalidLoan_callerIsNotRouter() external {
@@ -252,9 +252,9 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         _expectFillRevert(IAavePositionProtector.InvalidLoan.selector);
     }
 
-    function test_revertWhen_InvalidRule_buyTokenIsNotDebtToken() external {
+    function test_revertWhen_InvalidConfig_buyTokenIsNotDebtToken() external {
         quotedTrades[0].buyTokenIndex = quotedTrades[0].sellTokenIndex;
-        _expectFillRevert(IAavePositionProtector.InvalidRule.selector);
+        _expectFillRevert(IAavePositionProtector.InvalidConfig.selector);
     }
 
     function test_revertWhen_InvalidOrderExpiry_orderHasExpired() external {
@@ -377,13 +377,13 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         assertEq(token1.balanceOf(address(settlement)), SETTLEMENT_LIQUIDITY);
     }
 
-    function test_revertWhen_InvalidRule_borrowerChangesProtectionDuringSettlement() external {
+    function test_revertWhen_InvalidConfig_borrowerChangesProtectionDuringSettlement() external {
         GPv2Trade.Data[] memory trades = _singleTrade();
-        IAavePositionProtector.PositionProtectionConfig memory settings = protector.quoteInputs().config;
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
         GPv2Interaction.Data[][3] memory interactions;
         interactions[0] = new GPv2Interaction.Data[](1);
         interactions[0][0] =
-            GPv2Interaction.Data(address(this), 0, abi.encodeCall(this.checkRegistrationLocked, (settings)));
+            GPv2Interaction.Data(address(this), 0, abi.encodeCall(this.checkRegistrationLocked, (config)));
 
         _fill(trades, interactions);
     }
@@ -447,13 +447,13 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     }
 
     // Settlement calls this interaction while the loan is open.
-    function checkRegistrationLocked(IAavePositionProtector.PositionProtectionConfig calldata settings) external {
+    function checkRegistrationLocked(IAavePositionProtector.PositionProtectionConfig calldata config) external {
         vm.prank(BORROWER);
-        vm.expectRevert(IAavePositionProtector.InvalidRule.selector);
-        protector.registerProtection(settings);
+        vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
+        protector.registerProtection(config);
 
         vm.prank(BORROWER);
-        vm.expectRevert(IAavePositionProtector.InvalidRule.selector);
+        vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
         protector.cancel();
     }
 
