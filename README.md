@@ -155,10 +155,10 @@ Each Protector owns a standing CoW order for one borrower. The borrower can regi
 1. The borrower registers a market, token pair, trigger and target health factors, maximum oracle price discount, and optional expiry. The Protector registers the standing order with ComposableCoW.
 2. When the health factor is at or below the trigger, Watchtower reads `quoteInputs()` and submits one partially fillable BUY. The order fixes the total debt tokens to buy and the maximum collateral to spend. It can settle in one transaction or several.
 3. For each fill, the solver requests a flash loan for that piece. The Protector repays the borrower's debt and sells up to that piece's share of the signed collateral limit to cover the loan and fee.
-4. After Aave collects the loan, the selected debt must be lower. If the position still needs protection, its health factor must have improved and the order must have a remainder. Only that same order can continue above the trigger.
-5. When a fill reaches the target, the Protector closes any remainder. The standing config stays active. Editing or cancelling it invalidates the active order’s remainder. An unfilled quote can still execute if it meets the current config when the fill starts.
+4. Every fill must start at or below the trigger and reduce debt. An intermediate fill must improve the health factor. The fill that completes the BUY must reach the target.
+5. Settlement tracks how much has filled. If the first 40 of 100 units lift the health factor above the trigger, the remaining 60 can execute only if the position returns to the trigger or below before expiry.
 
-An order can expire before reaching the target. Watchtower can quote a fresh order when the position meets the trigger again. The borrower can also revoke their withdrawal allowance.
+Cancelling disables fills. Registering a compatible config can make an unexpired remainder eligible again. An order can expire below target.
 
 Watchtower sends the six fields of `AavePositionProtection.Quote`. A solver can fill the entire BUY in one transaction by setting `executedAmount` to the signed `buyAmount`.
 

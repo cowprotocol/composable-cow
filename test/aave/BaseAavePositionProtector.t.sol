@@ -302,10 +302,6 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL - COLLATERAL_SOLD);
         assertEq(token1.balanceOf(BORROWER), BUY_AMOUNT - FLASH_LOAN_REPAYMENT);
         assertEq(settlement.filledAmount(abi.encodePacked(digest, address(protector), ORDER_VALID_TO)), BUY_AMOUNT);
-        (uint256 filled, uint256 spent, bool closed,) = protector.partialProgress(digest);
-        assertEq(filled, BUY_AMOUNT);
-        assertEq(spent, COLLATERAL_SOLD);
-        assertTrue(closed);
         IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
         assertEq(inputs.position.debt, INITIAL_DEBT - PRINCIPAL);
         assertGe(inputs.position.healthFactor, TARGET_HF);
@@ -576,25 +572,28 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         router.flashLoanAndSettle(loans, batch);
     }
 
-    function test_partialBuyContinuesAboveTriggerAndRollsBackFailedLastFill() external {
-        (GPv2Order.Data memory otherOrder,) = _quote(ORDER_VALID_TO - 1);
-        (GPv2Trade.Data[] memory trades, bytes32 digest, bytes memory uid) = _firstPartialFill(HF_ABOVE_TRIGGER);
+    function test_partialBuyWaitsForTriggerAndRequiresTargetOnLastFill() external {
+        (GPv2Order.Data memory order,) = _quote(ORDER_VALID_TO);
+        (GPv2Trade.Data[] memory trades, bytes memory uid) = _firstPartialFill(HF_ABOVE_TRIGGER);
         GPv2Interaction.Data[][3] memory interactions;
         assertEq(settlement.filledAmount(uid), 30);
-        (,,, uint32 validTo) = protector.partialProgress(digest);
-        assertEq(validTo, ORDER_VALID_TO);
-        assertFalse(protector.quoteInputs().needsProtection);
-        (GPv2Order.Data memory activeOrder,) = _quote(ORDER_VALID_TO);
-        assertEq(GPv2Order.hash(activeOrder, settlement.domainSeparator()), digest);
-        assertFalse(protector.isOrderEligible(otherOrder));
+        assertFalse(protector.isOrderEligible(order));
         trades[0].executedAmount = 20;
+        vm.expectRevert(
+            abi.encodeWithSelector(IAavePositionProtector.IneligibleHealthFactor.selector, HF_ABOVE_TRIGGER)
+        );
+        _fill(trades, interactions, 16);
+
+        // Once the trigger is met again, the original BUY can finish only at the target.
+        protector.setHealthFactors(TRIGGER_HF, HF_ABOVE_TRIGGER);
+        assertTrue(protector.isOrderEligible(order));
         vm.expectRevert(
             abi.encodeWithSelector(IAavePositionProtector.TargetHealthFactorMissed.selector, HF_ABOVE_TRIGGER)
         );
         _fill(trades, interactions, 16);
         assertEq(settlement.filledAmount(uid), 30);
         assertEq(protector.quoteInputs().position.debt, INITIAL_DEBT - 24);
-        protector.setHealthFactors(HF_ABOVE_TRIGGER, TARGET_HF);
+        protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
         // The 25-unit debit fits the remaining budget of 35 but exceeds this fill's limit of 20.
         protector.setOraclePrices(1, 2, TOKEN_DECIMALS, TOKEN_DECIMALS);
         protector.setWithdrawalRounding(15);
@@ -605,24 +604,21 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         protector.setWithdrawalRounding(0);
         _fill(trades, interactions, 16);
         assertEq(settlement.filledAmount(uid), BUY_AMOUNT);
-        (uint256 filled, uint256 spent, bool closed,) = protector.partialProgress(digest);
-        assertEq(filled, BUY_AMOUNT);
-        assertEq(spent, COLLATERAL_SOLD);
-        assertTrue(closed);
+        assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL - COLLATERAL_SOLD);
     }
 
-    function test_partialBuyReachesTargetEarly() external {
-        (GPv2Order.Data memory order,) = _quote(ORDER_VALID_TO);
-        (, bytes32 digest, bytes memory uid) = _firstPartialFill(TARGET_HF);
-        _assertFirstFillRetired(digest, uid);
-
-        protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
-        assertFalse(protector.isOrderEligible(order));
+    function test_partialBuyMustImproveHealth() external {
+        GPv2Trade.Data[] memory trades = quotedTrades;
+        trades[0].executedAmount = 20;
+        protector.setHealthFactors(TRIGGER_HF, TRIGGER_HF);
+        GPv2Interaction.Data[][3] memory interactions;
+        vm.expectRevert(abi.encodeWithSelector(IAavePositionProtector.IneligibleHealthFactor.selector, TRIGGER_HF));
+        _fill(trades, interactions, 16);
     }
 
     function test_expiredRemainderRequiresFreshTrigger() external {
         (GPv2Order.Data memory nextOrder,) = _quote(ORDER_VALID_TO + 1);
-        (GPv2Trade.Data[] memory trades,,) = _firstPartialFill(HF_ABOVE_TRIGGER);
+        (GPv2Trade.Data[] memory trades,) = _firstPartialFill(HF_ABOVE_TRIGGER);
         vm.warp(ORDER_VALID_TO);
         vm.expectRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
         _fill(trades);
@@ -634,83 +630,40 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         assertEq(protector.quoteInputs().position.debt, INITIAL_DEBT - 24 - PRINCIPAL);
     }
 
-    function test_cancelRetiresActivePartialBuy() external {
-        (, bytes32 digest, bytes memory uid) = _firstPartialFill(HF_ABOVE_TRIGGER);
+    function test_remainderUsesCurrentConfigAfterCancellationAndRegistration() external {
+        (GPv2Trade.Data[] memory trades, bytes memory uid) = _firstPartialFill(TARGET_HF);
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
+        trades[0].executedAmount = 20;
+        GPv2Interaction.Data[][3] memory interactions;
         vm.prank(BORROWER);
         protector.cancel();
-        _assertFirstFillRetired(digest, uid);
-    }
+        vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
+        _fill(trades, interactions, 16);
 
-    function test_replacementRetiresActiveOrderAndRechecksUnstartedQuote() external {
-        // Save a different quote before the first order starts.
-        GPv2Trade.Data[] memory unstarted = new GPv2Trade.Data[](1);
-        unstarted[0] = _trade(ORDER_VALID_TO - 1);
-        (, bytes32 digest, bytes memory uid) = _firstPartialFill(HF_ABOVE_TRIGGER);
-
-        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
         config.triggerHF = TRIGGER_HF - 1;
         vm.prank(BORROWER);
         protector.registerProtection(config);
-        _assertFirstFillRetired(digest, uid);
-
-        // The saved quote can start only once the position reaches the new trigger.
         protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
         vm.expectRevert(abi.encodeWithSelector(IAavePositionProtector.IneligibleHealthFactor.selector, TRIGGER_HF));
-        _fill(unstarted);
+        _fill(trades, interactions, 16);
+        assertEq(settlement.filledAmount(uid), 30);
+
         protector.setHealthFactors(config.triggerHF, TARGET_HF);
-        _fill(unstarted);
-        assertEq(protector.quoteInputs().position.debt, INITIAL_DEBT - 24 - PRINCIPAL);
-    }
-
-    function testFuzz_settlementSeesClosedOrderAndUpdatedConfigDuringInvalidation(bool cancelConfig) external {
-        (,, bytes memory uid) = _firstPartialFill(HF_ABOVE_TRIGGER);
-        IAavePositionProtector.PositionProtectionConfig memory newConfig = protector.quoteInputs().config;
-        newConfig.triggerHF = TRIGGER_HF - 1;
-
-        // Observe the state inside Settlement's call, when a later write would still be invisible.
-        vm.etch(address(settlement), address(new InvalidationObserver(cancelConfig ? 0 : newConfig.triggerHF)).code);
-        vm.expectCall(address(settlement), abi.encodeCall(CoWSettlement.invalidateOrder, (uid)));
-        vm.prank(BORROWER);
-        if (cancelConfig) protector.cancel();
-        else protector.registerProtection(newConfig);
-    }
-
-    function _assertFirstFillRetired(bytes32 digest, bytes memory uid) internal {
-        assertEq(settlement.filledAmount(uid), type(uint256).max);
-        (uint256 filled, uint256 spent, bool closed,) = protector.partialProgress(digest);
-        assertEq(filled, 30);
-        assertEq(spent, 15);
-        assertTrue(closed);
+        _fill(trades, interactions, 16);
+        assertEq(settlement.filledAmount(uid), BUY_AMOUNT);
     }
 
     function _firstPartialFill(uint256 healthAfterFill)
         internal
-        returns (GPv2Trade.Data[] memory trades, bytes32 digest, bytes memory uid)
+        returns (GPv2Trade.Data[] memory trades, bytes memory uid)
     {
         protector.setHealthFactors(TRIGGER_HF, healthAfterFill);
         (GPv2Order.Data memory order,) = _quote(ORDER_VALID_TO);
-        digest = GPv2Order.hash(order, settlement.domainSeparator());
+        bytes32 digest = GPv2Order.hash(order, settlement.domainSeparator());
         uid = abi.encodePacked(digest, address(protector), ORDER_VALID_TO);
         trades = quotedTrades;
         trades[0].executedAmount = 30;
         GPv2Interaction.Data[][3] memory interactions;
         _fill(trades, interactions, 24);
-    }
-}
-
-contract InvalidationObserver {
-    /// @notice Trigger that must already be visible during invalidation, or zero after cancellation.
-    uint64 internal immutable expectedTriggerHF;
-
-    constructor(uint64 triggerHF) {
-        expectedTriggerHF = triggerHF;
-    }
-
-    function invalidateOrder(bytes calldata uid) external view {
-        MockBaseAavePositionProtector protector = MockBaseAavePositionProtector(msg.sender);
-        (,,, uint64 triggerHF,,,) = protector.config();
-        require(triggerHF == expectedTriggerHF, "old config visible");
-        (uint256 filled, uint256 spent, bool closed,) = protector.partialProgress(bytes32(uid[:32]));
-        require(closed && filled == 30 && spent == 15, "incomplete fill history");
     }
 }

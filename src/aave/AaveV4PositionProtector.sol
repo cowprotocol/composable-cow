@@ -62,8 +62,8 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
     /// @param spoke Where the borrower holds the position.
     /// @param collateralId ID of the reserve to sell from.
     /// @param debtId ID of the reserve to repay.
-    /// @param triggerHF Protection can start at or below this account health factor (1 is written as 1e18).
-    /// @param targetHF Lowest account health factor allowed after the sale (1 is written as 1e18).
+    /// @param triggerHF Each fill requires a health factor at or below this value (1 is written as 1e18).
+    /// @param targetHF Minimum health factor after the final fill (1 is written as 1e18).
     /// @param maxOraclePriceDiscountBps How far below the oracle price the sale can go, in basis points.
     /// @param expiry Unix time when the config ends, or zero to keep it open.
     function registerProtection(
@@ -197,7 +197,7 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         p.allowance = _withdrawAllowance(spoke);
 
         // Only quote collateral that the borrower has approved for an eligible fill.
-        if (p.allowance == 0 || !_canFill(config, activeOrderDigest, p.healthFactor)) return p;
+        if (p.allowance == 0 || p.healthFactor > config.triggerHF) return p;
 
         p.collateralBalance = _collateralBalance(spoke);
         // Leave one share for rounding.

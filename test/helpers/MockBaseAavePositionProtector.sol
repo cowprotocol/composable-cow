@@ -72,7 +72,7 @@ contract MockBaseAavePositionProtector is BaseAavePositionProtector {
         p.healthFactor = healthFactor;
         p.allowance = currentConfig.collateralToken.allowance(BORROWER, address(this));
 
-        if (p.allowance != 0 && p.debt != 0 && _canFill(currentConfig, activeOrderDigest, p.healthFactor)) {
+        if (p.allowance != 0 && p.debt != 0 && p.healthFactor <= currentConfig.triggerHF) {
             p.collateralBalance = currentConfig.collateralToken.balanceOf(BORROWER);
         }
     }

@@ -88,7 +88,7 @@ interface IAavePositionProtector {
     error InvalidOrderExpiry();
     /// @notice Unsupported token pair or too little collateral for the sale.
     error UnsupportedPosition();
-    /// @notice The health factor is above the borrower's trigger.
+    /// @notice The position is above the trigger or a partial fill failed to improve health.
     error IneligibleHealthFactor(uint256 healthFactor);
     /// @notice The borrower approved too little collateral for the sale or withdrawal.
     error InsufficientCollateralAllowance();
@@ -96,7 +96,7 @@ interface IAavePositionProtector {
     error InvalidLoan();
     /// @notice The order buys too little debt token for the collateral spent at the allowed discount.
     error PriceBelowOracleFloor(uint256 proceeds, uint256 minimum);
-    /// @notice Repayment left the health factor below target.
+    /// @notice The final fill left the health factor below target.
     error TargetHealthFactorMissed(uint256 healthFactor);
     /// @notice The fill failed to reduce the selected variable debt.
     error DebtNotReduced();
@@ -107,7 +107,7 @@ interface IAavePositionProtector {
     /// @return market V3 Pool or V4 Spoke, or zero if no config is registered.
     /// @return expiry Unix time when the config ends, or zero for no expiry.
     /// @return collateralToken Token the borrower chose to sell.
-    /// @return triggerHF Health factor at or below which protection can start, scaled by 1e18.
+    /// @return triggerHF Health factor at or below which a fill can execute, scaled by 1e18.
     /// @return debtToken Token used to repay the debt.
     /// @return targetHF Minimum health factor at the final fill, scaled by 1e18.
     /// @return maxOraclePriceDiscountBps Largest allowed discount from the oracle price, in basis points.
@@ -129,7 +129,7 @@ interface IAavePositionProtector {
     function quoteInputs() external view returns (PositionQuoteData memory inputs);
 
     /// @notice Clears the config and its CoW order, even after expiry or cancellation.
-    /// @dev Updating the config retires the active order. An unfilled quote can qualify under a later config.
+    /// @dev A later config can make an unexpired order eligible again, including its unfilled remainder.
     function cancel() external;
 
     /// @notice Uses Aave's loan to pay down debt, settle the trade and approve repayment.
