@@ -119,9 +119,13 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         // Borrow at most what the position owes in this reserve.
         require(amount <= position.debt, InvalidLoan());
 
+        // The borrower can still be protected below the liquidation threshold.
+        require(
+            _isInTriggerRange(position.healthFactor, currentConfig.triggerHF),
+            IneligibleHealthFactor(position.healthFactor)
+        );
+
         (GPv2Trade.Data memory trade, bytes memory uid) = _validateLoanOrder(currentConfig, callbackData);
-        // Every fill must qualify, even when the order has already traded.
-        require(position.healthFactor <= currentConfig.triggerHF, IneligibleHealthFactor(position.healthFactor));
         uint256 filledBefore = SETTLEMENT.filledAmount(uid);
 
         // Rounding each fill's share down keeps the sum within the signed sell amount.
@@ -264,8 +268,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         // The position already passed the trigger check before the flash loan.
         if (activePhase == LoanPhase.Settling) return true;
         if (activePhase != LoanPhase.Idle) return false;
-        Position memory position = _position(currentConfig);
-        return position.collateralBalance != 0 && position.healthFactor <= currentConfig.triggerHF;
+        return _position(currentConfig).collateralBalance != 0;
     }
 
     /// @notice Verifies a fill or previews an order between loans.
@@ -296,7 +299,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
         inputs.config = currentConfig;
         inputs.position = _position(currentConfig);
-        inputs.needsProtection = inputs.position.healthFactor <= currentConfig.triggerHF;
+        inputs.needsProtection = _isInTriggerRange(inputs.position.healthFactor, currentConfig.triggerHF);
 
         // Skip prices and fees when the adapter reports no collateral to sell.
         if (inputs.position.collateralBalance == 0) return inputs;
@@ -450,6 +453,14 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     /// @return Handler, zero salt and empty static input.
     function _orderParams() internal view returns (IConditionalOrder.ConditionalOrderParams memory) {
         return IConditionalOrder.ConditionalOrderParams(HANDLER, bytes32(0), "");
+    }
+
+    /// @notice Checks whether the health factor allows a fill.
+    /// @param hf Current health factor, with 1 written as 1e18.
+    /// @param triggerHF Highest health factor that permits a fill.
+    /// @return True at or below the trigger, including positions open to liquidation.
+    function _isInTriggerRange(uint256 hf, uint64 triggerHF) internal pure returns (bool) {
+        return hf <= triggerHF;
     }
 
     /// @notice Reads the holder's current token balance.

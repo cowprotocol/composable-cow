@@ -29,8 +29,8 @@ contract MockBaseAavePositionProtector is BaseAavePositionProtector {
         address borrower
     ) BaseAavePositionProtector(handler, registry, settlement, lender, router, borrower) {}
 
-    function registerProtection(PositionProtectionConfig calldata currentConfig) external onlyBorrower whenIdle {
-        _registerProtection(currentConfig);
+    function registerProtection(PositionProtectionConfig calldata newConfig) external onlyBorrower whenIdle {
+        _registerProtection(newConfig);
     }
 
     function setWithdrawalRounding(uint256 amount) external {
@@ -72,7 +72,7 @@ contract MockBaseAavePositionProtector is BaseAavePositionProtector {
         p.healthFactor = healthFactor;
         p.allowance = currentConfig.collateralToken.allowance(BORROWER, address(this));
 
-        if (p.allowance != 0 && p.debt != 0 && p.healthFactor <= currentConfig.triggerHF) {
+        if (p.allowance != 0 && p.debt != 0 && _isInTriggerRange(p.healthFactor, currentConfig.triggerHF)) {
             p.collateralBalance = currentConfig.collateralToken.balanceOf(BORROWER);
         }
     }

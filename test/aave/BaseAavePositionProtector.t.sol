@@ -48,7 +48,9 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     uint256 internal constant DEBT_CLEARING_PRICE = 1;
     uint256 internal constant COLLATERAL_SOLD = BUY_AMOUNT * DEBT_CLEARING_PRICE / COLLATERAL_CLEARING_PRICE;
     uint256 internal constant DEBT_TOKEN_INDEX = 1;
-    uint32 internal constant ORDER_VALID_TO = type(uint32).max - 1;
+    uint32 internal constant ORDER_VALID_TO = type(uint32).max;
+    bytes32 internal constant DEFAULT_APP_DATA = bytes32(0);
+    bytes32 internal constant OTHER_APP_DATA = keccak256("another quote");
 
     AavePositionProtectionHandler internal immutable HANDLER = new AavePositionProtectionHandler();
     address internal immutable BORROWER = makeAddr("borrower");
@@ -95,7 +97,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
             })
         );
         vm.stopPrank();
-        quotedTrades.push(_trade(ORDER_VALID_TO));
+        quotedTrades.push(_trade(DEFAULT_APP_DATA));
     }
 
     function test_revertWhen_InvalidDeployment_borrowerOrRelayerIsZero() external {
@@ -292,7 +294,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         deal(address(token1), address(protector), prefundedDebtTokens);
         GPv2Trade.Data[] memory trades = _singleTrade();
 
-        (GPv2Order.Data memory order,) = _quote(ORDER_VALID_TO);
+        (GPv2Order.Data memory order,) = _quote(DEFAULT_APP_DATA);
         bytes32 digest = GPv2Order.hash(order, settlement.domainSeparator());
 
         vm.expectEmit(address(protector));
@@ -394,14 +396,14 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     }
 
     function test_success_idlePreviewAcceptsRegisteredOrder() external {
-        (GPv2Order.Data memory order, bytes memory signature) = _quote(ORDER_VALID_TO);
+        (GPv2Order.Data memory order, bytes memory signature) = _quote(DEFAULT_APP_DATA);
         bytes32 digest = GPv2Order.hash(order, settlement.domainSeparator());
 
         assertEq(bytes32(protector.isValidSignature(digest, signature)), bytes32(protector.isValidSignature.selector));
     }
 
     function test_revertWhen_InvalidLoan_settlementVerifiesWhileIdle() external {
-        (GPv2Order.Data memory order, bytes memory signature) = _quote(ORDER_VALID_TO);
+        (GPv2Order.Data memory order, bytes memory signature) = _quote(DEFAULT_APP_DATA);
         bytes32 digest = GPv2Order.hash(order, settlement.domainSeparator());
 
         vm.prank(address(settlement));
@@ -421,7 +423,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
     function test_revertWhen_tradeDiffersFromSignedOrder() external {
         GPv2Trade.Data[] memory trades = _singleTrade();
-        trades[0].appData = keccak256("different app data");
+        trades[0].appData = OTHER_APP_DATA;
 
         vm.expectRevert(bytes("Settlement reverted"));
         _fill(trades);
@@ -431,7 +433,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
     function test_revertWhen_sameOrderFillsTwiceInOneBatch() external {
         GPv2Trade.Data[] memory trades = new GPv2Trade.Data[](2);
-        trades[0] = _trade(ORDER_VALID_TO);
+        trades[0] = _trade(DEFAULT_APP_DATA);
         trades[1] = trades[0];
 
         vm.expectRevert(bytes("Settlement reverted"));
@@ -442,8 +444,8 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
     function test_revertWhen_secondOrderUsesSameLoan() external {
         GPv2Trade.Data[] memory trades = new GPv2Trade.Data[](2);
-        trades[0] = _trade(ORDER_VALID_TO);
-        trades[1] = _trade(ORDER_VALID_TO - 1);
+        trades[0] = _trade(DEFAULT_APP_DATA);
+        trades[1] = _trade(OTHER_APP_DATA);
 
         vm.expectRevert(bytes("Settlement reverted"));
         _fill(trades);
@@ -501,9 +503,9 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         _expectFillRevert(IAavePositionProtector.UnexpectedTokenMovement.selector);
     }
 
-    function _quote(uint32 validTo) internal view returns (GPv2Order.Data memory order, bytes memory signature) {
+    function _quote(bytes32 appData) internal view returns (GPv2Order.Data memory order, bytes memory signature) {
         AavePositionProtectionHandler.Quote memory quote =
-            AavePositionProtectionHandler.Quote(token0, token1, SELL_LIMIT, BUY_AMOUNT, bytes32(0), validTo);
+            AavePositionProtectionHandler.Quote(token0, token1, SELL_LIMIT, BUY_AMOUNT, appData, ORDER_VALID_TO);
         return registry.getTradeableOrderWithSignature(
             address(protector),
             IConditionalOrder.ConditionalOrderParams(HANDLER, 0, ""),
@@ -512,8 +514,8 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         );
     }
 
-    function _trade(uint32 validTo) internal view returns (GPv2Trade.Data memory trade) {
-        (GPv2Order.Data memory order, bytes memory signature) = _quote(validTo);
+    function _trade(bytes32 appData) internal view returns (GPv2Trade.Data memory trade) {
+        (GPv2Order.Data memory order, bytes memory signature) = _quote(appData);
 
         trade.buyTokenIndex = DEBT_TOKEN_INDEX;
         trade.receiver = order.receiver;
@@ -528,7 +530,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
     function _singleTrade() internal view returns (GPv2Trade.Data[] memory trades) {
         trades = new GPv2Trade.Data[](1);
-        trades[0] = _trade(ORDER_VALID_TO);
+        trades[0] = _trade(DEFAULT_APP_DATA);
     }
 
     function _assertRescueAt(uint256 healthFactor) internal {
@@ -573,7 +575,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     }
 
     function test_partialBuyWaitsForTriggerAndRequiresTargetOnLastFill() external {
-        (GPv2Order.Data memory order,) = _quote(ORDER_VALID_TO);
+        (GPv2Order.Data memory order,) = _quote(DEFAULT_APP_DATA);
         (GPv2Trade.Data[] memory trades, bytes memory uid) = _firstPartialFill(HF_ABOVE_TRIGGER);
         GPv2Interaction.Data[][3] memory interactions;
         assertEq(settlement.filledAmount(uid), 30);
@@ -616,18 +618,14 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         _fill(trades, interactions, 16);
     }
 
-    function test_expiredRemainderRequiresFreshTrigger() external {
-        (GPv2Order.Data memory nextOrder,) = _quote(ORDER_VALID_TO + 1);
+    function test_expiredRemainderCannotFillEvenAtTrigger() external {
         (GPv2Trade.Data[] memory trades,) = _firstPartialFill(HF_ABOVE_TRIGGER);
-        vm.warp(ORDER_VALID_TO);
-        vm.expectRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
-        _fill(trades);
-        assertFalse(protector.isOrderEligible(nextOrder));
-
         protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
-        trades[0] = _trade(ORDER_VALID_TO + 1);
-        _fill(trades);
-        assertEq(protector.quoteInputs().position.debt, INITIAL_DEBT - 24 - PRINCIPAL);
+        vm.warp(ORDER_VALID_TO);
+        trades[0].executedAmount = 20;
+        GPv2Interaction.Data[][3] memory interactions;
+        vm.expectRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
+        _fill(trades, interactions, 16);
     }
 
     function test_remainderUsesCurrentConfigAfterCancellationAndRegistration() external {
@@ -658,7 +656,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         returns (GPv2Trade.Data[] memory trades, bytes memory uid)
     {
         protector.setHealthFactors(TRIGGER_HF, healthAfterFill);
-        (GPv2Order.Data memory order,) = _quote(ORDER_VALID_TO);
+        (GPv2Order.Data memory order,) = _quote(DEFAULT_APP_DATA);
         bytes32 digest = GPv2Order.hash(order, settlement.domainSeparator());
         uid = abi.encodePacked(digest, address(protector), ORDER_VALID_TO);
         trades = quotedTrades;

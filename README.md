@@ -152,15 +152,23 @@ For a TWAP with `t0 == 0`, calling `createWithContext` again can change the star
 
 Each Protector owns a standing CoW order for one borrower. The borrower can register before borrowing or granting a withdrawal allowance.
 
-1. The borrower registers a market, token pair, trigger and target health factors, maximum oracle price discount, and optional expiry. The Protector registers the standing order with ComposableCoW.
-2. When the health factor is at or below the trigger, Watchtower reads `quoteInputs()` and submits one partially fillable BUY. The order fixes the total debt tokens to buy and the maximum collateral to spend. It can settle in one transaction or several.
-3. For each fill, the solver requests a flash loan for that piece. The Protector repays the borrower's debt and sells up to that piece's share of the signed collateral limit to cover the loan and fee.
-4. Every fill must start at or below the trigger and reduce debt. An intermediate fill must improve the health factor. The fill that completes the BUY must reach the target.
-5. Settlement tracks how much has filled. If the first 40 of 100 units lift the health factor above the trigger, the remaining 60 can execute only if the position returns to the trigger or below before expiry.
+1. The borrower registers the market, token pair, trigger and target health factors, maximum oracle price discount, and optional expiry.
+   1. The Protector registers the standing order with ComposableCoW.
+2. The Watchtower reads `quoteInputs()` to check the trigger and available collateral. Rescue is possible even below a health factor of 1.
+3. The Watchtower prices a BUY for the flash loan principal and fee. A solver can fill the entire order at once or in parts.
+4. The Watchtower asks ComposableCoW for the order.
+   1. The handler checks eligibility with the Protector.
+   2. ComposableCoW returns the buy order and its signature.
+5. The Watchtower submits the order with the flash loan details in its app data.
+6. For each fill, a solver sends the batch to the CoW Flash Loan Router with a loan sized to that fill.
+   1. The Protector borrows the debt token from Aave to repay the borrower's position debt.
+   2. CoW sells up to that fill’s share of the approved collateral to cover the loan and fee.
+   3. Aave collects repayment.
+   4. Every fill must start at or below the trigger and reduce debt. Intermediate fills must improve the health factor. The final fill must reach the target.
 
-Cancelling disables fills. Registering a compatible config can make an unexpired remainder eligible again. An order can expire below target.
+Settlement tracks the filled amount. If the first 40 of 100 units lift the health factor above the trigger, the remaining 60 can execute only if the position returns to the trigger or below before expiry.
 
-Watchtower sends the six fields of `AavePositionProtection.Quote`. A solver can fill the entire BUY in one transaction by setting `executedAmount` to the signed `buyAmount`.
+A fill leaves protection active. The borrower can edit or cancel between fills. An unexpired order can still fill after an edit or re-registration if it meets the current config. Cancellation removes the CoW authorization. The borrower can revoke the withdrawal allowance separately.
 
 ## Aave V4 position protection
 

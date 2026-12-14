@@ -71,7 +71,7 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
 
     function _openPosition() internal {
         borrower = makeAddr("debt-first V3 borrower");
-        IConditionalOrder handler = new AavePositionProtectionHandler();
+        AavePositionProtectionHandler handler = new AavePositionProtectionHandler();
         orderParams = IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), "");
         protector = new AaveV3PositionProtector(
             handler,
@@ -155,17 +155,18 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
     }
 
     function _previewFill(uint256 limit) internal view returns (Fill memory fill) {
-        AavePositionProtectionHandler.Quote memory quote = AavePositionProtectionHandler.Quote(
-            SettlementToken(address(weth)),
-            SettlementToken(address(usdc)),
-            limit,
-            buyAmount,
-            bytes32(0),
-            uint32(block.timestamp + 5 minutes)
+        bytes memory input = abi.encode(
+            AavePositionProtectionHandler.Quote(
+                SettlementToken(address(weth)),
+                SettlementToken(address(usdc)),
+                limit,
+                buyAmount,
+                bytes32(0),
+                uint32(block.timestamp + 5 minutes)
+            )
         );
-        (fill.order, fill.signature) = REGISTRY.getTradeableOrderWithSignature(
-            address(protector), orderParams, abi.encode(quote), new bytes32[](0)
-        );
+        (fill.order, fill.signature) =
+            REGISTRY.getTradeableOrderWithSignature(address(protector), orderParams, input, new bytes32[](0));
         fill.uid = new bytes(GPv2Order.UID_LENGTH);
         GPv2Order.packOrderUidParams(
             fill.uid, GPv2Order.hash(fill.order, SETTLEMENT.domainSeparator()), address(protector), fill.order.validTo
@@ -550,6 +551,7 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         pool.setConfiguration(address(usdc), reserve);
 
         Fill memory fill = _previewFill(sellLimit);
+        assertTrue(protector.isOrderEligible(fill.order));
 
         vm.expectRevert(Errors.FlashloanDisabled.selector);
         _settle(fill);

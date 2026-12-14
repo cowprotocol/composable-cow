@@ -84,7 +84,7 @@ contract AaveV4PositionProtectorForkTest is Test {
         forkEnabled = true;
 
         borrower = makeAddr("debt-first V4 borrower");
-        IConditionalOrder handler = new AavePositionProtectionHandler();
+        AavePositionProtectionHandler handler = new AavePositionProtectionHandler();
         orderParams = IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), "");
         protector = new AaveV4PositionProtector(
             handler, REGISTRY, CoWSettlement(address(SETTLEMENT)), LENDER, ROUTER, borrower, GIVER, TAKER
@@ -279,6 +279,7 @@ contract AaveV4PositionProtectorForkTest is Test {
         // With the cap restored, one wei still cannot buy a supply share.
         assertTrue(vm.revertToState(snapshot));
         _registerProtection(TRIGGER_HF + 1, 1000);
+        fill = _previewFill(SELL_LIMIT);
         fill.spent = SELL_LIMIT - 1;
         _settle(fill);
         assertEq(WETH.balanceOf(borrower) - beforeRefund, 1);
@@ -488,12 +489,13 @@ contract AaveV4PositionProtectorForkTest is Test {
 
     function _previewFill(uint256 sellLimit) internal view returns (Fill memory fill) {
         uint256 premium = PRINCIPAL * LENDER.FLASHLOAN_PREMIUM_TOTAL() / 10_000;
-        AavePositionProtectionHandler.Quote memory quote = AavePositionProtectionHandler.Quote(
-            WETH, USDC, sellLimit, PRINCIPAL + premium, bytes32(0), uint32(block.timestamp + 5 minutes)
+        bytes memory input = abi.encode(
+            AavePositionProtectionHandler.Quote(
+                WETH, USDC, sellLimit, PRINCIPAL + premium, keccak256("fork quote"), uint32(block.timestamp + 5 minutes)
+            )
         );
-        (fill.order, fill.signature) = REGISTRY.getTradeableOrderWithSignature(
-            address(protector), orderParams, abi.encode(quote), new bytes32[](0)
-        );
+        (fill.order, fill.signature) =
+            REGISTRY.getTradeableOrderWithSignature(address(protector), orderParams, input, new bytes32[](0));
         fill.uid = new bytes(56);
         GPv2Order.packOrderUidParams(
             fill.uid, GPv2Order.hash(fill.order, SETTLEMENT.domainSeparator()), address(protector), fill.order.validTo

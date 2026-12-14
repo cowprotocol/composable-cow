@@ -78,19 +78,17 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         // The borrower must approve both managers, and both must accept this Spoke.
         require(_managerEnabled(spoke, address(GIVER)) && _managerEnabled(spoke, address(TAKER)), UnsupportedPosition());
 
-        // Read both reserve tokens before replacing the stored reserve IDs and config.
-        PositionProtectionConfig memory newConfig = PositionProtectionConfig(
-            address(spoke),
-            expiry,
-            IERC20(_reserve(spoke, collateralId).underlying),
-            triggerHF,
-            IERC20(_reserve(spoke, debtId).underlying),
-            targetHF,
-            maxOraclePriceDiscountBps
-        );
+        // Read both tokens before replacing the stored reserve IDs.
+        IERC20 collateralToken = IERC20(_reserve(spoke, collateralId).underlying);
+        IERC20 debtToken = IERC20(_reserve(spoke, debtId).underlying);
         collateralReserveId = collateralId;
         debtReserveId = debtId;
-        _registerProtection(newConfig);
+
+        _registerProtection(
+            PositionProtectionConfig(
+                address(spoke), expiry, collateralToken, triggerHF, debtToken, targetHF, maxOraclePriceDiscountBps
+            )
+        );
     }
 
     /// @inheritdoc BaseAavePositionProtector
@@ -196,8 +194,8 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         p.debt = debt;
         p.allowance = _withdrawAllowance(spoke);
 
-        // Only quote collateral that the borrower has approved for an eligible fill.
-        if (p.allowance == 0 || p.healthFactor > config.triggerHF) return p;
+        // Skip the sale if the withdrawal limit is zero or the health factor is outside the trigger range.
+        if (p.allowance == 0 || !_isInTriggerRange(p.healthFactor, config.triggerHF)) return p;
 
         p.collateralBalance = _collateralBalance(spoke);
         // Leave one share for rounding.
