@@ -127,7 +127,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
         (GPv2Trade.Data memory trade, bytes memory uid) = _validateLoanOrder(currentConfig, callbackData);
 
-        // Rounding each fill's share down keeps the sum within the signed sell amount.
+        // Calculate the maximum collateral to sell for this fill's share of the buy amount.
         uint256 sellLimit = Math.mulDiv(trade.sellAmount, trade.executedAmount, trade.buyAmount);
         require(sellLimit != 0 && sellLimit <= position.allowance, InsufficientCollateralAllowance());
         require(sellLimit <= position.collateralBalance, UnsupportedPosition());
@@ -262,6 +262,10 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         override
         returns (bool)
     {
+        // The position already passed the trigger check before the flash loan.
+        if (activePhase == LoanPhase.Settling) return true;
+        if (activePhase != LoanPhase.Idle) return false;
+
         PositionProtectionConfig memory currentConfig = config;
 
         if (sellToken != address(currentConfig.collateralToken) || buyToken != address(currentConfig.debtToken)) {
@@ -272,9 +276,6 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
             return false;
         }
 
-        // The position already passed the trigger check before the flash loan.
-        if (activePhase == LoanPhase.Settling) return true;
-        if (activePhase != LoanPhase.Idle) return false;
         return _position(currentConfig).collateralBalance != 0;
     }
 
