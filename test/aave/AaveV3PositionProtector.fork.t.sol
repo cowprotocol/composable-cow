@@ -23,7 +23,7 @@ import {
 import {Loan, IFlashLoanRouter} from "../../src/vendored/IFlashLoanRouter.sol";
 import {IAaveFlashLender} from "../../src/vendored/IAaveFlashLender.sol";
 import {CoWSettlement} from "../../src/vendored/CoWSettlement.sol";
-import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol";
+import {AavePositionProtectionHandler} from "../../src/types/AavePositionProtectionHandler.sol";
 import {AaveV3PositionProtector} from "../../src/aave/AaveV3PositionProtector.sol";
 import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
 import {ComposableCoW} from "../../src/ComposableCoW.sol";
@@ -71,7 +71,7 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
 
     function _openPosition() internal {
         borrower = makeAddr("debt-first V3 borrower");
-        IConditionalOrder handler = new AavePositionProtection();
+        IConditionalOrder handler = new AavePositionProtectionHandler();
         orderParams = IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), "");
         protector = new AaveV3PositionProtector(
             handler,
@@ -155,7 +155,7 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
     }
 
     function _previewFill(uint256 limit) internal view returns (Fill memory fill) {
-        AavePositionProtection.Quote memory quote = AavePositionProtection.Quote(
+        AavePositionProtectionHandler.Quote memory quote = AavePositionProtectionHandler.Quote(
             SettlementToken(address(weth)),
             SettlementToken(address(usdc)),
             limit,

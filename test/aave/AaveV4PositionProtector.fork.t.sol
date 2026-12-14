@@ -21,7 +21,7 @@ import {
     IERC20
 } from "cowprotocol/contracts/GPv2Settlement.sol";
 import {Loan, IFlashLoanRouter} from "../../src/vendored/IFlashLoanRouter.sol";
-import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol";
+import {AavePositionProtectionHandler} from "../../src/types/AavePositionProtectionHandler.sol";
 import {AaveV4PositionProtector} from "../../src/aave/AaveV4PositionProtector.sol";
 import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
 import {ComposableCoW} from "../../src/ComposableCoW.sol";
@@ -84,7 +84,7 @@ contract AaveV4PositionProtectorForkTest is Test {
         forkEnabled = true;
 
         borrower = makeAddr("debt-first V4 borrower");
-        IConditionalOrder handler = new AavePositionProtection();
+        IConditionalOrder handler = new AavePositionProtectionHandler();
         orderParams = IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), "");
         protector = new AaveV4PositionProtector(
             handler, REGISTRY, CoWSettlement(address(SETTLEMENT)), LENDER, ROUTER, borrower, GIVER, TAKER
@@ -488,7 +488,7 @@ contract AaveV4PositionProtectorForkTest is Test {
 
     function _previewFill(uint256 sellLimit) internal view returns (Fill memory fill) {
         uint256 premium = PRINCIPAL * LENDER.FLASHLOAN_PREMIUM_TOTAL() / 10_000;
-        AavePositionProtection.Quote memory quote = AavePositionProtection.Quote(
+        AavePositionProtectionHandler.Quote memory quote = AavePositionProtectionHandler.Quote(
             WETH, USDC, sellLimit, PRINCIPAL + premium, bytes32(0), uint32(block.timestamp + 5 minutes)
         );
         (fill.order, fill.signature) = REGISTRY.getTradeableOrderWithSignature(

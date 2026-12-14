@@ -3,14 +3,23 @@ pragma solidity ^0.8.30;
 
 import {IAavePositionProtector} from "../aave/interfaces/IAavePositionProtector.sol";
 import {GPv2Order} from "cowprotocol/contracts/libraries/GPv2Order.sol";
+
 import {IERC20} from "cowprotocol/contracts/interfaces/IERC20.sol";
 
 import {BaseConditionalOrder} from "../BaseConditionalOrder.sol";
 import {IConditionalOrder, IConditionalOrderGenerator} from "../interfaces/IConditionalOrder.sol";
 
-/// @notice Builds a buy order for the debt token needed to repay a flash loan.
+/// @notice Builds a partially fillable buy order for the debt token needed to repay a flash loan.
 /// @author CoW Foundation
-contract AavePositionProtection is BaseConditionalOrder {
+contract AavePositionProtectionHandler is BaseConditionalOrder {
+    error InvalidOrderLength();
+    error ZeroSellToken();
+    error ZeroBuyToken();
+    error IdenticalTokens();
+    error ZeroSellAmount();
+    error ZeroBuyAmount();
+    error ExpiredQuote();
+
     /// @notice The amounts, order metadata, and expiry supplied with a repayment quote.
     struct Quote {
         /// @notice Collateral token the Protector may sell.
@@ -34,19 +43,19 @@ contract AavePositionProtection is BaseConditionalOrder {
         override
         returns (GPv2Order.Data memory order)
     {
-        // Watchtower must supply a quote.
+        // Watchtower must supply an encoded quote.
         if (offchainInput.length == 0) revert IConditionalOrder.PollTryNextBlock("repayment quote required");
-        require(offchainInput.length >= 6 * 32, IConditionalOrder.OrderNotValid("invalid quote length"));
 
+        // Quote has six static ABI words.
+        require(offchainInput.length == 6 * 32, InvalidOrderLength());
         Quote memory quote = abi.decode(offchainInput, (Quote));
-        require(
-            address(quote.sellToken) != address(0) && address(quote.buyToken) != address(0)
-                && quote.sellToken != quote.buyToken && quote.sellAmount != 0 && quote.buyAmount != 0
-                && quote.validTo > block.timestamp,
-            IConditionalOrder.OrderNotValid("invalid quote")
-        );
+        require(address(quote.sellToken) != address(0), ZeroSellToken());
+        require(address(quote.buyToken) != address(0), ZeroBuyToken());
+        require(quote.sellToken != quote.buyToken, IdenticalTokens());
+        require(quote.sellAmount != 0, ZeroSellAmount());
+        require(quote.buyAmount != 0, ZeroBuyAmount());
+        require(quote.validTo > block.timestamp, ExpiredQuote());
 
-        // The same BUY can settle in one trade or several smaller trades.
         order = GPv2Order.Data({
             sellToken: quote.sellToken,
             buyToken: quote.buyToken,

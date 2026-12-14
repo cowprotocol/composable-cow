@@ -6,7 +6,7 @@ import {IPoolAddressesProviderRegistry} from "aave-v3-origin/contracts/interface
 import {ComposableCoW} from "../../src/ComposableCoW.sol";
 import {AaveV3PositionProtector} from "../../src/aave/AaveV3PositionProtector.sol";
 import {AaveV3PositionProtectorFactory} from "../../src/aave/AaveV3PositionProtectorFactory.sol";
-import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol";
+import {AavePositionProtectionHandler} from "../../src/types/AavePositionProtectionHandler.sol";
 import {CoWSettlement} from "../../src/vendored/CoWSettlement.sol";
 import {IAaveFlashLender} from "../../src/vendored/IAaveFlashLender.sol";
 import {IFlashLoanRouter} from "../../src/vendored/IFlashLoanRouter.sol";
@@ -21,7 +21,7 @@ contract AaveV3PositionProtectorFactoryTest is CoWProtocol {
     function setUp() public override {
         super.setUp();
         deps = AaveV3PositionProtectorFactory.Dependencies({
-            handler: new AavePositionProtection(),
+            handler: new AavePositionProtectionHandler(),
             registry: new ComposableCoW(address(settlement)),
             settlement: CoWSettlement(address(settlement)),
             flashLender: IAaveFlashLender(makeAddr("lender")),
