@@ -320,7 +320,11 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         vm.prank(borrower);
         protector.registerProtection(config);
 
-        assertFalse(protector.isOrderEligible(fill.order));
+        assertFalse(
+            protector.isProtectionNeeded(
+                address(fill.order.sellToken), address(fill.order.buyToken), fill.order.validTo
+            )
+        );
         vm.expectRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
         _settle(fill);
 
@@ -551,7 +555,11 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         pool.setConfiguration(address(usdc), reserve);
 
         Fill memory fill = _previewFill(sellLimit);
-        assertTrue(protector.isOrderEligible(fill.order));
+        assertTrue(
+            protector.isProtectionNeeded(
+                address(fill.order.sellToken), address(fill.order.buyToken), fill.order.validTo
+            )
+        );
 
         vm.expectRevert(Errors.FlashloanDisabled.selector);
         _settle(fill);

@@ -232,7 +232,11 @@ contract AaveV4PositionProtectorForkTest is Test {
             SPOKE, WETH_ID, USDC_ID, TRIGGER_HF, TARGET_HF, DISCOUNT_BPS, fill.order.validTo - 1
         );
 
-        assertFalse(protector.isOrderEligible(fill.order));
+        assertFalse(
+            protector.isProtectionNeeded(
+                address(fill.order.sellToken), address(fill.order.buyToken), fill.order.validTo
+            )
+        );
         vm.expectRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
         _settle(fill);
 

@@ -574,12 +574,27 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         router.flashLoanAndSettle(loans, batch);
     }
 
+    function test_isProtectionNeededChecksTokensAndExpiry() external {
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
+        config.expiry = uint32(block.timestamp + 1 hours);
+        vm.prank(BORROWER);
+        protector.registerProtection(config);
+
+        address sell = address(config.collateralToken);
+        address buy = address(config.debtToken);
+        assertTrue(protector.isProtectionNeeded(sell, buy, config.expiry));
+        assertFalse(protector.isProtectionNeeded(address(this), buy, config.expiry));
+        assertFalse(protector.isProtectionNeeded(sell, address(this), config.expiry));
+        assertFalse(protector.isProtectionNeeded(sell, buy, uint32(block.timestamp)));
+        assertFalse(protector.isProtectionNeeded(sell, buy, config.expiry + 1));
+    }
+
     function test_partialBuyWaitsForTriggerAndRequiresTargetOnLastFill() external {
         (GPv2Order.Data memory order,) = _quote(DEFAULT_APP_DATA);
         (GPv2Trade.Data[] memory trades, bytes memory uid) = _firstPartialFill(HF_ABOVE_TRIGGER);
         GPv2Interaction.Data[][3] memory interactions;
         assertEq(settlement.filledAmount(uid), 30);
-        assertFalse(protector.isOrderEligible(order));
+        assertFalse(protector.isProtectionNeeded(address(order.sellToken), address(order.buyToken), order.validTo));
         trades[0].executedAmount = 20;
         vm.expectRevert(
             abi.encodeWithSelector(IAavePositionProtector.IneligibleHealthFactor.selector, HF_ABOVE_TRIGGER)
@@ -588,7 +603,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
         // Once the trigger is met again, the original BUY can finish only at the target.
         protector.setHealthFactors(TRIGGER_HF, HF_ABOVE_TRIGGER);
-        assertTrue(protector.isOrderEligible(order));
+        assertTrue(protector.isProtectionNeeded(address(order.sellToken), address(order.buyToken), order.validTo));
         vm.expectRevert(
             abi.encodeWithSelector(IAavePositionProtector.TargetHealthFactorMissed.selector, HF_ABOVE_TRIGGER)
         );

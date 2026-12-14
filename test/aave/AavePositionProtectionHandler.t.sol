@@ -71,9 +71,16 @@ contract AavePositionProtectionHandlerTest is Test {
     }
 
     function test_revertWhen_PollTryNextBlock_protectorRejectsQuote() external {
-        bytes memory input = abi.encode(_defaultQuote());
-        GPv2Order.Data memory order = handler.getTradeableOrder(protector, address(0), 0, "", input);
-        vm.mockCall(protector, abi.encodeCall(IAavePositionProtector.isOrderEligible, (order)), abi.encode(false));
+        AavePositionProtectionHandler.Quote memory quote = _defaultQuote();
+        bytes memory input = abi.encode(quote);
+        vm.mockCall(
+            protector,
+            abi.encodeCall(
+                IAavePositionProtector.isProtectionNeeded,
+                (address(quote.sellToken), address(quote.buyToken), quote.validTo)
+            ),
+            abi.encode(false)
+        );
         vm.expectRevert(abi.encodeWithSelector(IConditionalOrder.PollTryNextBlock.selector, "position ineligible"));
         handler.getTradeableOrder(protector, address(0), 0, "", input);
     }
@@ -116,7 +123,7 @@ contract AavePositionProtectionHandlerTest is Test {
     /// @notice Sets the Protector's response to eligibility checks.
     function _mockProtectorEligibility(bool eligible) internal {
         vm.mockCall(
-            protector, abi.encodeWithSelector(IAavePositionProtector.isOrderEligible.selector), abi.encode(eligible)
+            protector, abi.encodeWithSelector(IAavePositionProtector.isProtectionNeeded.selector), abi.encode(eligible)
         );
     }
 

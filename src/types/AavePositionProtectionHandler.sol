@@ -56,6 +56,14 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
         require(quote.buyAmount != 0, ZeroBuyAmount());
         require(quote.validTo > block.timestamp, ExpiredQuote());
 
+        // Check the current position and whether this order can start or continue.
+        require(
+            IAavePositionProtector(owner).isProtectionNeeded(
+                address(quote.sellToken), address(quote.buyToken), quote.validTo
+            ),
+            IConditionalOrder.PollTryNextBlock("position ineligible")
+        );
+
         order = GPv2Order.Data({
             sellToken: quote.sellToken,
             buyToken: quote.buyToken,
@@ -70,11 +78,5 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
             sellTokenBalance: GPv2Order.BALANCE_ERC20,
             buyTokenBalance: GPv2Order.BALANCE_ERC20
         });
-
-        // Check the current position and whether this order can start or continue.
-        require(
-            IAavePositionProtector(owner).isOrderEligible(order),
-            IConditionalOrder.PollTryNextBlock("position ineligible")
-        );
     }
 }

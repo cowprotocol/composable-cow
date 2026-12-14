@@ -2,7 +2,6 @@
 pragma solidity ^0.8.30;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {GPv2Order} from "cowprotocol/contracts/libraries/GPv2Order.sol";
 
 /// @notice Sells collateral to repay one borrower's Aave debt.
 /// @author CoW Foundation
@@ -156,5 +155,5 @@ interface IAavePositionProtector {
     function isProtectionActive() external view returns (bool);
 
     /// @notice Reports whether the handler can build an order for this borrower.
-    function isOrderEligible(GPv2Order.Data calldata order) external view returns (bool);
+    function isProtectionNeeded(address sellToken, address buyToken, uint32 validTo) external view returns (bool);
 }

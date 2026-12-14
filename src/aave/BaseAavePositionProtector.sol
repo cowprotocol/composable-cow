@@ -126,7 +126,6 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         );
 
         (GPv2Trade.Data memory trade, bytes memory uid) = _validateLoanOrder(currentConfig, callbackData);
-        uint256 filledBefore = SETTLEMENT.filledAmount(uid);
 
         // Rounding each fill's share down keeps the sum within the signed sell amount.
         uint256 sellLimit = Math.mulDiv(trade.sellAmount, trade.executedAmount, trade.buyAmount);
@@ -142,6 +141,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         activeSignatureHash = keccak256(trade.signature);
         expectedCallbackHash = keccak256(abi.encode(amount, keccak256(data)));
 
+        uint256 filledBefore = SETTLEMENT.filledAmount(uid);
         // Aave calls executeOperation, which clears expectedCallbackHash before using the loan.
         activePhase = LoanPhase.InLoan;
         FLASH_LENDER.flashLoanSimple(address(this), token, amount, data, 0);
@@ -256,15 +256,22 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     }
 
     /// @inheritdoc IAavePositionProtector
-    function isOrderEligible(GPv2Order.Data calldata order) external view override returns (bool) {
+    function isProtectionNeeded(address sellToken, address buyToken, uint32 validTo)
+        external
+        view
+        override
+        returns (bool)
+    {
         PositionProtectionConfig memory currentConfig = config;
-        // Check every quote against the current config, including a partially filled BUY.
-        if (
-            !_isProtectionActive(currentConfig.market, currentConfig.expiry)
-                || address(order.sellToken) != address(currentConfig.collateralToken)
-                || address(order.buyToken) != address(currentConfig.debtToken) || order.validTo <= block.timestamp
-                || (currentConfig.expiry != 0 && order.validTo > currentConfig.expiry)
-        ) return false;
+
+        if (sellToken != address(currentConfig.collateralToken) || buyToken != address(currentConfig.debtToken)) {
+            return false;
+        }
+        if (!_isProtectionActive(currentConfig.market, currentConfig.expiry)) return false;
+        if (validTo <= block.timestamp || (currentConfig.expiry != 0 && validTo > currentConfig.expiry)) {
+            return false;
+        }
+
         // The position already passed the trigger check before the flash loan.
         if (activePhase == LoanPhase.Settling) return true;
         if (activePhase != LoanPhase.Idle) return false;
