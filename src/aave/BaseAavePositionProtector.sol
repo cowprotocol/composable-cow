@@ -241,7 +241,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     }
 
     /// @inheritdoc IAavePositionProtector
-    function isOrderEligible() external view override returns (bool) {
+    function isProtectionNeeded() external view override returns (bool) {
         // The position already passed. Settlement must still check the selected signature.
         if (activePhase == LoanPhase.Settling) return true;
 

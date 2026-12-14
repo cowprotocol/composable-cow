@@ -7,7 +7,7 @@ import {ITakerPositionManager} from "aave-v4/src/position-manager/interfaces/ITa
 import {ComposableCoW} from "../../src/ComposableCoW.sol";
 import {AaveV4PositionProtector} from "../../src/aave/AaveV4PositionProtector.sol";
 import {AaveV4PositionProtectorFactory} from "../../src/aave/AaveV4PositionProtectorFactory.sol";
-import {AavePositionProtection} from "../../src/types/AavePositionProtection.sol";
+import {AavePositionProtectionHandler} from "../../src/types/AavePositionProtectionHandler.sol";
 import {CoWSettlement} from "../../src/vendored/CoWSettlement.sol";
 import {IAaveFlashLender} from "../../src/vendored/IAaveFlashLender.sol";
 import {IFlashLoanRouter} from "../../src/vendored/IFlashLoanRouter.sol";
@@ -26,7 +26,7 @@ contract AaveV4PositionProtectorFactoryTest is CoWProtocol {
         vm.etch(giver, hex"00"); // The constructor requires deployed managers.
         vm.etch(taker, hex"00");
         deps = AaveV4PositionProtectorFactory.Dependencies({
-            handler: new AavePositionProtection(),
+            handler: new AavePositionProtectionHandler(),
             registry: new ComposableCoW(address(settlement)),
             settlement: CoWSettlement(address(settlement)),
             flashLender: IAaveFlashLender(makeAddr("lender")),
