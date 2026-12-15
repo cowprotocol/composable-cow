@@ -36,6 +36,11 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     /// @notice Aave registry this protector trusts to identify V3 markets.
     IPoolAddressesProviderRegistry internal immutable PROVIDER_REGISTRY;
 
+    struct TokenPair {
+        IERC20 collateralToken;
+        IERC20 debtToken;
+    }
+
     constructor(
         IConditionalOrder handler_,
         ComposableCoW registry,
@@ -43,25 +48,29 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         IAaveFlashLender flashLender_,
         IFlashLoanRouter router_,
         address borrower_,
-        IPoolAddressesProviderRegistry providerRegistry_
-    ) BaseAavePositionProtector(handler_, registry, settlement_, flashLender_, router_, borrower_) {
+        IPoolAddressesProviderRegistry providerRegistry_,
+        address market_
+    ) BaseAavePositionProtector(handler_, registry, settlement_, flashLender_, router_, borrower_, market_) {
         require(address(providerRegistry_) != address(0), InvalidDeployment());
         PROVIDER_REGISTRY = providerRegistry_;
     }
 
-    /// @notice Sets the borrower's protection config. The borrower can supply collateral and approve its aTokens later.
-    /// @param newConfig The Pool, collateral and debt assets, health factor limits, price discount and expiry.
-    function registerProtection(PositionProtectionConfig calldata newConfig) external onlyBorrower whenIdle {
-        // A registered Aave market must identify this Pool as its own.
-        IPool pool = IPool(newConfig.market);
+    /// @notice Replaces the borrower's limits and ordered pairs. The borrower can approve aTokens later.
+    function setProtection(Limits calldata limits, TokenPair[] calldata pairs) external onlyBorrower whenIdle {
+        IPool pool = IPool(MARKET);
         require(_isRegisteredPool(pool), UnsupportedPosition());
 
-        // Both assets must be listed. We use the aToken to withdraw collateral and the variable debt token to read debt.
-        IERC20 aToken = _aToken(pool, newConfig.collateralToken);
-        IERC20 variableDebtToken = _variableDebtToken(pool, newConfig.debtToken);
-        require(address(aToken) != address(0) && address(variableDebtToken) != address(0), UnsupportedPosition());
-
-        _registerProtection(newConfig);
+        _beginProtection(limits);
+        for (uint256 i; i < pairs.length; ++i) {
+            TokenPair calldata pair = pairs[i];
+            require(
+                address(_aToken(pool, pair.collateralToken)) != address(0)
+                    && address(_variableDebtToken(pool, pair.debtToken)) != address(0),
+                UnsupportedPosition()
+            );
+            _addPair(Pair(pair.collateralToken, pair.debtToken, 0, 0));
+        }
+        _finishProtection();
     }
 
     /// @inheritdoc BaseAavePositionProtector
@@ -182,10 +191,9 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
                 || collateral.configuration.getPaused() || collateral.configuration.getFrozen()
         ) return p;
 
-        // The quote covers only the selected collateral and debt.
+        // The selected reserves must be in use. Other reserves also contribute to the health factor.
         DataTypes.UserConfigurationMap memory user = pool.getUserConfiguration(account);
-        if (!user.isUsingAsCollateralOne() || !user.isUsingAsCollateral(collateral.id)) return p;
-        if (!user.isBorrowingOne() || !user.isBorrowing(debtReserve.id)) return p;
+        if (!user.isUsingAsCollateral(collateral.id) || !user.isBorrowing(debtReserve.id)) return p;
 
         // E-mode can change the liquidation threshold used in the quote.
         if (pool.getUserEMode(account) != 0) return p;

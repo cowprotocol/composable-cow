@@ -29,7 +29,7 @@ contract AavePositionProtectionHandlerTest is Test {
     }
 
     function testFuzz_revertWhen_quoteHasWrongLength(bytes calldata input) external {
-        vm.assume(input.length != 0 && input.length != abi.encode(_defaultQuote()).length);
+        vm.assume(input.length != 0 && (input.length < 8 * 32 || input.length % 32 != 0));
         vm.expectRevert(AavePositionProtectionHandler.InvalidOrderLength.selector);
         handler.getTradeableOrder(protector, address(0), 0, "", input);
     }
@@ -72,12 +72,12 @@ contract AavePositionProtectionHandlerTest is Test {
 
     function test_revertWhen_PollTryNextBlock_protectorRejectsQuote() external {
         AavePositionProtectionHandler.Quote memory quote = _defaultQuote();
-        bytes memory input = abi.encode(quote);
+        bytes memory input = abi.encode(quote, bytes(""));
         vm.mockCall(
             protector,
             abi.encodeCall(
                 IAavePositionProtector.isProtectionNeeded,
-                (address(quote.sellToken), address(quote.buyToken), quote.validTo)
+                (quote.pairId, address(quote.sellToken), address(quote.buyToken), quote.validTo)
             ),
             abi.encode(false)
         );
@@ -85,7 +85,9 @@ contract AavePositionProtectionHandlerTest is Test {
         handler.getTradeableOrder(protector, address(0), 0, "", input);
     }
 
-    function testFuzz_buildsOrderFromQuote(AavePositionProtectionHandler.Quote memory quote) external {
+    function testFuzz_buildsOrderFromQuote(AavePositionProtectionHandler.Quote memory quote, bytes calldata suffix)
+        external
+    {
         vm.assume(
             address(quote.sellToken) != address(0) && address(quote.buyToken) != address(0)
                 && quote.sellToken != quote.buyToken
@@ -93,7 +95,7 @@ contract AavePositionProtectionHandlerTest is Test {
         vm.assume(quote.sellAmount != 0 && quote.buyAmount != 0);
 
         vm.assume(quote.validTo > block.timestamp);
-        bytes memory encodedQuote = abi.encode(quote);
+        bytes memory encodedQuote = abi.encode(quote, suffix);
 
         GPv2Order.Data memory order = handler.getTradeableOrder(protector, makeAddr("sender"), 0, "", encodedQuote);
 
@@ -103,12 +105,22 @@ contract AavePositionProtectionHandlerTest is Test {
         assertEq(order.sellAmount, quote.sellAmount);
         assertEq(order.buyAmount, quote.buyAmount);
         assertEq(order.validTo, quote.validTo);
-        assertEq(order.appData, quote.appData);
+        assertEq(order.appData, handler.appDataHash(quote.pairId, suffix));
         assertEq(order.feeAmount, 0);
         assertEq(order.kind, GPv2Order.KIND_BUY);
         assertTrue(order.partiallyFillable);
         assertEq(order.sellTokenBalance, GPv2Order.BALANCE_ERC20);
         assertEq(order.buyTokenBalance, GPv2Order.BALANCE_ERC20);
+    }
+
+    function test_appDataBindsReservePairAndLoanMetadata() external {
+        bytes memory suffix = bytes('"metadata":{}}');
+        assertEq(
+            handler.appDataHash(bytes32(uint256(42)), suffix),
+            keccak256(
+                '{"appCode":"aave-0x000000000000000000000000000000000000000000000000000000000000002a","metadata":{}}'
+            )
+        );
     }
 
     /// @notice Checks that an invalid quote takes precedence over a Protector rejection.
@@ -117,7 +129,7 @@ contract AavePositionProtectionHandlerTest is Test {
     {
         _mockProtectorEligibility(false);
         vm.expectRevert(errorSelector);
-        handler.getTradeableOrder(protector, address(0), 0, "", abi.encode(quote));
+        handler.getTradeableOrder(protector, address(0), 0, "", abi.encode(quote, bytes("")));
     }
 
     /// @notice Sets the Protector's response to eligibility checks.
@@ -127,7 +139,7 @@ contract AavePositionProtectionHandlerTest is Test {
         );
     }
 
-    /// @notice Returns a valid quote using the default tokens, amounts, app data, and expiry.
+    /// @notice Returns a valid quote using the default tokens, amounts, pair ID and expiry.
     function _defaultQuote() internal pure returns (AavePositionProtectionHandler.Quote memory) {
         return _quoteWithAmounts(DEFAULT_SELL_AMOUNT, DEFAULT_BUY_AMOUNT);
     }
@@ -143,7 +155,7 @@ contract AavePositionProtectionHandlerTest is Test {
             buyToken: IERC20(address(2)),
             sellAmount: sellAmount,
             buyAmount: buyAmount,
-            appData: keccak256("quote"),
+            pairId: keccak256("pair"),
             validTo: 3600
         });
     }

@@ -31,11 +31,14 @@ contract AaveV4PositionProtectorFactoryTest is CoWProtocol {
             settlement: CoWSettlement(address(settlement)),
             flashLender: IAaveFlashLender(makeAddr("lender")),
             router: IFlashLoanRouter(makeAddr("router")),
+            market: makeAddr("market"),
             giver: IGiverPositionManager(giver),
             taker: ITakerPositionManager(taker)
         });
 
         factory = new AaveV4PositionProtectorFactory();
+        assertLe(address(factory).code.length, 24_576, "V4 factory exceeds the EIP-170 code size limit");
+
         vm.prank(borrower);
         protector = factory.deploy(deps);
     }
@@ -66,9 +69,17 @@ contract AaveV4PositionProtectorFactoryTest is CoWProtocol {
         assertEq(factory.predict(borrower, deps), address(protector));
     }
 
-    function test_success_newDependenciesDeployAnotherProtectorForSameBorrower() external {
+    function test_revertWhen_sameMarketHasDifferentDependencies() external {
+        deps.router = IFlashLoanRouter(makeAddr("other router"));
+        vm.prank(borrower);
+        vm.expectRevert(AaveV4PositionProtectorFactory.ConflictingDeployment.selector);
+        factory.deploy(deps);
+        assertEq(factory.getProtectors(borrower).length, 1);
+    }
+
+    function test_success_sameBorrowerCanProtectAnotherMarket() external {
         AaveV4PositionProtectorFactory.Dependencies memory updated = deps;
-        updated.router = IFlashLoanRouter(makeAddr("other router"));
+        updated.market = makeAddr("other market");
         address predicted = factory.predict(borrower, updated);
         assertTrue(predicted != address(protector));
         vm.startPrank(borrower);
@@ -86,6 +97,7 @@ contract AaveV4PositionProtectorFactoryTest is CoWProtocol {
     function test_fuzz_success_factoryRetriesDeploymentOnceManagerHasCode(bool replaceGiver) external {
         address manager = makeAddr("new manager");
         AaveV4PositionProtectorFactory.Dependencies memory updated = deps;
+        updated.market = makeAddr("other market");
         if (replaceGiver) updated.giver = IGiverPositionManager(manager);
         else updated.taker = ITakerPositionManager(manager);
         address predicted = factory.predict(borrower, updated);

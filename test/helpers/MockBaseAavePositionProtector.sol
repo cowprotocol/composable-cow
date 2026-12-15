@@ -26,11 +26,16 @@ contract MockBaseAavePositionProtector is BaseAavePositionProtector {
         CoWSettlement settlement,
         IAaveFlashLender lender,
         IFlashLoanRouter router,
-        address borrower
-    ) BaseAavePositionProtector(handler, registry, settlement, lender, router, borrower) {}
+        address borrower,
+        address market
+    ) BaseAavePositionProtector(handler, registry, settlement, lender, router, borrower, market) {}
 
-    function registerProtection(PositionProtectionConfig calldata newConfig) external onlyBorrower whenIdle {
-        _registerProtection(newConfig);
+    function setProtection(Limits calldata limits, Pair[] calldata pairs) external onlyBorrower whenIdle {
+        _beginProtection(limits);
+        for (uint256 i; i < pairs.length; ++i) {
+            _addPair(pairs[i]);
+        }
+        _finishProtection();
     }
 
     function setWithdrawalRounding(uint256 amount) external {

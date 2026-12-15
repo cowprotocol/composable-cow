@@ -26,6 +26,7 @@ contract AaveV3PositionProtectorFactoryTest is CoWProtocol {
             settlement: CoWSettlement(address(settlement)),
             flashLender: IAaveFlashLender(makeAddr("lender")),
             router: IFlashLoanRouter(makeAddr("router")),
+            market: makeAddr("market"),
             providerRegistry: IPoolAddressesProviderRegistry(makeAddr("provider registry"))
         });
 
@@ -62,9 +63,17 @@ contract AaveV3PositionProtectorFactoryTest is CoWProtocol {
         assertEq(factory.predict(borrower, deps), address(protector));
     }
 
-    function test_success_newDependenciesDeployAnotherProtectorForSameBorrower() external {
+    function test_revertWhen_sameMarketHasDifferentDependencies() external {
+        deps.router = IFlashLoanRouter(makeAddr("other router"));
+        vm.prank(borrower);
+        vm.expectRevert(AaveV3PositionProtectorFactory.ConflictingDeployment.selector);
+        factory.deploy(deps);
+        assertEq(factory.getProtectors(borrower).length, 1);
+    }
+
+    function test_success_sameBorrowerCanProtectAnotherMarket() external {
         AaveV3PositionProtectorFactory.Dependencies memory updated = deps;
-        updated.router = IFlashLoanRouter(makeAddr("other router"));
+        updated.market = makeAddr("other market");
         address predicted = factory.predict(borrower, updated);
         assertTrue(predicted != address(protector));
         vm.startPrank(borrower);
@@ -80,6 +89,7 @@ contract AaveV3PositionProtectorFactoryTest is CoWProtocol {
     }
 
     function test_revertWhen_providerRegistryIsZero() external {
+        deps.market = makeAddr("other market");
         deps.providerRegistry = IPoolAddressesProviderRegistry(address(0));
 
         vm.prank(borrower);

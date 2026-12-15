@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0
 pragma solidity ^0.8.30;
 
-import {Test} from "aave-v4/lib/forge-std/src/Test.sol";
+import {AaveFork} from "./AaveFork.sol";
 import {IAccessManaged} from "aave-v4/src/dependencies/openzeppelin/IAccessManaged.sol";
 import {IAaveFlashLender} from "../../src/vendored/IAaveFlashLender.sol";
 import {CoWSettlement} from "../../src/vendored/CoWSettlement.sol";
@@ -12,42 +12,19 @@ import {ReserveFlagsMap} from "aave-v4/src/spoke/libraries/ReserveFlagsMap.sol";
 import {ISpoke, ReserveFlags} from "aave-v4/src/spoke/interfaces/ISpoke.sol";
 import {IGiverPositionManager} from "aave-v4/src/position-manager/interfaces/IGiverPositionManager.sol";
 import {ITakerPositionManager} from "aave-v4/src/position-manager/interfaces/ITakerPositionManager.sol";
-import {
-    GPv2Interaction,
-    GPv2Order,
-    GPv2Settlement,
-    GPv2Signing,
-    GPv2Trade,
-    IERC20
-} from "cowprotocol/contracts/GPv2Settlement.sol";
-import {Loan, IFlashLoanRouter} from "../../src/vendored/IFlashLoanRouter.sol";
+import {IERC20} from "cowprotocol/contracts/GPv2Settlement.sol";
 import {AavePositionProtectionHandler} from "../../src/types/AavePositionProtectionHandler.sol";
 import {AaveV4PositionProtector} from "../../src/aave/AaveV4PositionProtector.sol";
 import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
-import {ComposableCoW} from "../../src/ComposableCoW.sol";
 import {IConditionalOrder} from "../../src/interfaces/IConditionalOrder.sol";
 import {IWETH} from "../helpers/IWETH.sol";
-import {GPv2TradeEncoder} from "../vendored/GPv2TradeEncoder.sol";
 
 /// @dev Set ETH_RPC_URL to an Ethereum archive endpoint to run the fork suite.
-contract AaveV4PositionProtectorForkTest is Test {
-    struct Fill {
-        /// @notice Full BUY order returned by the registered handler.
-        GPv2Order.Data order;
-        /// @notice ERC-1271 signature payload for the Protector and this order.
-        bytes signature;
-        /// @notice CoW order UID used to verify the fill in Settlement.
-        bytes uid;
-        uint256 spent; // WETH sold by the solver.
-    }
-
+contract AaveV4PositionProtectorForkTest is AaveFork {
     ISpoke internal constant SPOKE = ISpoke(0x94e7A5dCbE816e498b89aB752661904E2F56c485);
     IGiverPositionManager internal constant GIVER = IGiverPositionManager(0x17A54b8d6D9C68e7fa1C7112AC998EA1BA51d11e);
     ITakerPositionManager internal constant TAKER = ITakerPositionManager(0x6c044c0D3801499bCAbfAd458B70880bc518e9F7);
     IAaveFlashLender internal constant LENDER = IAaveFlashLender(0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2);
-    GPv2Settlement internal constant SETTLEMENT = GPv2Settlement(payable(0x9008D19f58AAbD9eD0D60971565AA8510560ab41));
-    IFlashLoanRouter internal constant ROUTER = IFlashLoanRouter(0x9da8B48441583a2b93e2eF8213aAD0EC0b392C69);
-    ComposableCoW internal constant REGISTRY = ComposableCoW(0xfdaFc9d1902f4e0b84f65F49f244b32b31013b74);
     IWETH internal constant WETH = IWETH(0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2);
     IERC20 internal constant USDC = IERC20(0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48);
     address internal constant SOLVER = 0x95480d3f27658E73b2785D30beb0c847D78294c7;
@@ -64,9 +41,9 @@ contract AaveV4PositionProtectorForkTest is Test {
     uint64 internal constant UNREACHABLE_TARGET_HF = 2 ether;
     uint16 internal constant DISCOUNT_BPS = 200;
     uint256 internal constant SELL_LIMIT = 0.0368 ether;
+    bytes32 internal constant PAIR_ID = keccak256(abi.encode(SPOKE, WETH_ID, USDC_ID));
     bool internal forkEnabled;
     address internal borrower;
-    IConditionalOrder.ConditionalOrderParams internal orderParams;
     AaveV4PositionProtector internal protector;
 
     modifier onFork() {
@@ -87,7 +64,15 @@ contract AaveV4PositionProtectorForkTest is Test {
         AavePositionProtectionHandler handler = new AavePositionProtectionHandler();
         orderParams = IConditionalOrder.ConditionalOrderParams(handler, bytes32(0), "");
         protector = new AaveV4PositionProtector(
-            handler, REGISTRY, CoWSettlement(address(SETTLEMENT)), LENDER, ROUTER, borrower, GIVER, TAKER
+            handler,
+            REGISTRY,
+            CoWSettlement(address(SETTLEMENT)),
+            LENDER,
+            ROUTER,
+            borrower,
+            GIVER,
+            TAKER,
+            address(SPOKE)
         );
 
         // Open a WETH-backed USDC loan just below the protection trigger.
@@ -119,16 +104,43 @@ contract AaveV4PositionProtectorForkTest is Test {
         deal(address(USDC), address(SETTLEMENT), USDC.balanceOf(address(SETTLEMENT)) + usdcDebt);
     }
 
+    function test_watchtowerOrder() external onFork {
+        AaveV4PositionProtector.ReservePair[] memory pairs = new AaveV4PositionProtector.ReservePair[](3);
+        pairs[0] = AaveV4PositionProtector.ReservePair(WSTETH_ID, USDC_ID);
+        pairs[1] = AaveV4PositionProtector.ReservePair(WETH_ID, USDC_ID);
+        pairs[2] = AaveV4PositionProtector.ReservePair(WETH_ID, GHO_ID);
+        vm.prank(borrower);
+        protector.setProtection(IAavePositionProtector.Limits(TRIGGER_HF, TARGET_HF, DISCOUNT_BPS, 0), pairs);
+
+        uint256 otherCollateral = SPOKE.getUserSuppliedShares(WSTETH_ID, borrower);
+        uint256 otherDebt = SPOKE.getUserTotalDebt(GHO_ID, borrower);
+        uint256 collateral = SPOKE.getUserSuppliedAssets(WETH_ID, borrower);
+        uint256 debt = SPOKE.getUserTotalDebt(USDC_ID, borrower);
+        Fill memory fill = _watchtower(protector, PAIR_ID);
+        if (fill.signature.length == 0) return;
+
+        _settle(fill);
+        assertEq(SPOKE.getUserSuppliedShares(WSTETH_ID, borrower), otherCollateral);
+        assertEq(SPOKE.getUserTotalDebt(GHO_ID, borrower), otherDebt);
+        _checkFill(
+            fill,
+            collateral - SPOKE.getUserSuppliedAssets(WETH_ID, borrower),
+            debt - SPOKE.getUserTotalDebt(USDC_ID, borrower),
+            SPOKE.getUserAccountData(borrower).healthFactor,
+            TARGET_HF
+        );
+    }
+
     function test_success_fillRepaysUsdcAndResuppliesUnsoldWeth() external onFork {
-        IAavePositionProtector.PositionQuoteData memory quote = protector.quoteInputs();
+        IAavePositionProtector.PositionQuoteData memory quote = protector.quoteInputs(PAIR_ID);
         assertGt(quote.position.collateralBalance, 0);
         assertEq(address(quote.config.collateralToken), address(WETH));
         assertEq(address(quote.config.debtToken), address(USDC));
         assertEq(quote.collateralDecimals, 18);
         assertEq(quote.debtDecimals, 6);
         assertEq(quote.position.allowance, WITHDRAW_CAP);
-        assertEq(protector.collateralReserveId(), WETH_ID);
-        assertEq(protector.debtReserveId(), USDC_ID);
+        assertEq(quote.config.collateralReserveId, WETH_ID);
+        assertEq(quote.config.debtReserveId, USDC_ID);
 
         uint256 wstEthBefore = SPOKE.getUserSuppliedShares(WSTETH_ID, borrower);
         uint256 ghoBefore = SPOKE.getUserTotalDebt(GHO_ID, borrower);
@@ -153,10 +165,10 @@ contract AaveV4PositionProtectorForkTest is Test {
 
         // The same Protector can switch pairs without changing the borrower's other reserves.
         vm.prank(borrower);
-        protector.registerProtection(SPOKE, WSTETH_ID, GHO_ID, TRIGGER_HF, TARGET_HF, DISCOUNT_BPS, 0);
-        quote = protector.quoteInputs();
-        assertEq(protector.collateralReserveId(), WSTETH_ID);
-        assertEq(protector.debtReserveId(), GHO_ID);
+        _setPair(WSTETH_ID, GHO_ID, TARGET_HF, DISCOUNT_BPS, 0);
+        quote = protector.quoteInputs(keccak256(abi.encode(SPOKE, WSTETH_ID, GHO_ID)));
+        assertEq(quote.config.collateralReserveId, WSTETH_ID);
+        assertEq(quote.config.debtReserveId, GHO_ID);
         assertEq(address(quote.config.collateralToken), SPOKE.getReserve(WSTETH_ID).underlying);
         assertEq(address(quote.config.debtToken), SPOKE.getReserve(GHO_ID).underlying);
     }
@@ -204,7 +216,7 @@ contract AaveV4PositionProtectorForkTest is Test {
 
     function test_revertWhen_BorrowerOnly_otherAccountRegistersProtection() external onFork {
         vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
-        protector.registerProtection(SPOKE, WETH_ID, USDC_ID, TRIGGER_HF, TARGET_HF, DISCOUNT_BPS, 0);
+        _setPair(WETH_ID, USDC_ID, TARGET_HF, DISCOUNT_BPS, 0);
     }
 
     function test_revertWhen_IneligibleHealthFactor_borrowerRepaysAfterQuote() external onFork {
@@ -215,7 +227,7 @@ contract AaveV4PositionProtectorForkTest is Test {
         SPOKE.repay(USDC_ID, repayment, borrower);
         vm.stopPrank();
 
-        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs(PAIR_ID);
         assertGt(inputs.position.healthFactor, TRIGGER_HF);
         assertFalse(inputs.needsProtection);
         assertEq(inputs.position.collateralBalance, 0);
@@ -228,13 +240,11 @@ contract AaveV4PositionProtectorForkTest is Test {
     function test_revertWhen_InvalidOrderExpiry_orderOutlivesConfigOrExpiresNow() external onFork {
         Fill memory fill = _previewFill(SELL_LIMIT);
         vm.prank(borrower);
-        protector.registerProtection(
-            SPOKE, WETH_ID, USDC_ID, TRIGGER_HF, TARGET_HF, DISCOUNT_BPS, fill.order.validTo - 1
-        );
+        _setPair(WETH_ID, USDC_ID, TARGET_HF, DISCOUNT_BPS, fill.order.validTo - 1);
 
         assertFalse(
             protector.isProtectionNeeded(
-                address(fill.order.sellToken), address(fill.order.buyToken), fill.order.validTo
+                PAIR_ID, address(fill.order.sellToken), address(fill.order.buyToken), fill.order.validTo
             )
         );
         vm.expectRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
@@ -342,17 +352,17 @@ contract AaveV4PositionProtectorForkTest is Test {
     function test_success_quoteRequiresCollateralDebtAndAllowance() external onFork {
         bytes memory status = abi.encodeCall(ISpoke.getUserReserveStatus, (WETH_ID, borrower));
         vm.mockCall(address(SPOKE), status, abi.encode(false, false));
-        assertEq(protector.quoteInputs().position.collateralBalance, 0);
+        assertEq(protector.quoteInputs(PAIR_ID).position.collateralBalance, 0);
         vm.clearMockedCalls();
 
         vm.mockCall(address(SPOKE), abi.encodeCall(ISpoke.getUserTotalDebt, (USDC_ID, borrower)), abi.encode(0));
-        assertEq(protector.quoteInputs().position.debt, 0);
-        assertEq(protector.quoteInputs().position.collateralBalance, 0);
+        assertEq(protector.quoteInputs(PAIR_ID).position.debt, 0);
+        assertEq(protector.quoteInputs(PAIR_ID).position.collateralBalance, 0);
         vm.clearMockedCalls();
 
         vm.prank(borrower);
         TAKER.approveWithdraw(address(SPOKE), WETH_ID, address(protector), 0);
-        assertEq(protector.quoteInputs().position.collateralBalance, 0);
+        assertEq(protector.quoteInputs(PAIR_ID).position.collateralBalance, 0);
     }
 
     function test_revertWhen_UnsupportedPosition_managerLosesAccess() external onFork {
@@ -370,7 +380,7 @@ contract AaveV4PositionProtectorForkTest is Test {
     }
 
     function _assertManagerUnavailable() internal {
-        assertEq(protector.quoteInputs().position.collateralBalance, 0);
+        assertEq(protector.quoteInputs(PAIR_ID).position.collateralBalance, 0);
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
         _registerProtection(TARGET_HF, DISCOUNT_BPS);
         vm.clearMockedCalls();
@@ -381,13 +391,19 @@ contract AaveV4PositionProtectorForkTest is Test {
         for (uint256 i; i < ids.length; ++i) {
             ISpoke.Reserve memory reserve = SPOKE.getReserve(ids[i]);
             bytes memory readReserve = abi.encodeCall(ISpoke.getReserve, (ids[i]));
+            address underlying = reserve.underlying;
+            reserve.underlying = address(1);
+            vm.mockCall(address(SPOKE), readReserve, abi.encode(reserve));
+            assertEq(protector.quoteInputs(PAIR_ID).position.collateralBalance, 0);
+            reserve.underlying = underlying;
+
             reserve.flags = ReserveFlags.wrap(ReserveFlagsMap.PAUSED_MASK);
             vm.mockCall(address(SPOKE), readReserve, abi.encode(reserve));
-            assertEq(protector.quoteInputs().position.collateralBalance, 0);
+            assertEq(protector.quoteInputs(PAIR_ID).position.collateralBalance, 0);
 
             reserve.flags = ReserveFlags.wrap(ReserveFlagsMap.FROZEN_MASK);
             vm.mockCall(address(SPOKE), readReserve, abi.encode(reserve));
-            assertEq(protector.quoteInputs().position.collateralBalance != 0, ids[i] == USDC_ID); // Frozen debt can still be repaid.
+            assertEq(protector.quoteInputs(PAIR_ID).position.collateralBalance != 0, ids[i] == USDC_ID); // Frozen debt can still be repaid.
             vm.clearMockedCalls();
 
             IHub hub = IHub(address(reserve.hub));
@@ -395,11 +411,11 @@ contract AaveV4PositionProtectorForkTest is Test {
             IHub.SpokeConfig memory config = hub.getSpokeConfig(reserve.assetId, address(SPOKE));
             config.active = false;
             vm.mockCall(address(hub), readConfig, abi.encode(config));
-            assertEq(protector.quoteInputs().position.collateralBalance, 0);
+            assertEq(protector.quoteInputs(PAIR_ID).position.collateralBalance, 0);
             config.active = true;
             config.halted = true;
             vm.mockCall(address(hub), readConfig, abi.encode(config));
-            assertEq(protector.quoteInputs().position.collateralBalance, 0);
+            assertEq(protector.quoteInputs(PAIR_ID).position.collateralBalance, 0);
             vm.clearMockedCalls();
         }
     }
@@ -415,12 +431,12 @@ contract AaveV4PositionProtectorForkTest is Test {
             abi.encodeCall(ISpoke.getDynamicReserveConfig, (WETH_ID, position.dynamicConfigKey)),
             abi.encode(ISpoke.DynamicReserveConfig(0, 0, 0))
         );
-        assertEq(protector.quoteInputs().position.collateralBalance, 0);
+        assertEq(protector.quoteInputs(PAIR_ID).position.collateralBalance, 0);
 
         vm.clearMockedCalls();
         position.suppliedShares = 0;
         vm.mockCall(address(SPOKE), readPosition, abi.encode(position));
-        assertEq(protector.quoteInputs().position.collateralBalance, 0);
+        assertEq(protector.quoteInputs(PAIR_ID).position.collateralBalance, 0);
     }
 
     function test_revertWhen_InvalidOraclePrice_eitherTokenHasNoPrice() external onFork {
@@ -431,7 +447,7 @@ contract AaveV4PositionProtectorForkTest is Test {
             vm.mockCall(address(SPOKE), abi.encodeCall(ISpoke.getUserAccountData, (borrower)), abi.encode(account));
             vm.mockCall(SPOKE.ORACLE(), abi.encodeCall(IPriceOracle.getReservePrice, (ids[i])), abi.encode(0));
             vm.expectRevert(AaveV4PositionProtector.InvalidOraclePrice.selector);
-            protector.quoteInputs();
+            protector.quoteInputs(PAIR_ID);
             vm.clearMockedCalls();
         }
     }
@@ -456,54 +472,27 @@ contract AaveV4PositionProtectorForkTest is Test {
 
     function _registerProtection(uint64 target, uint16 discount) internal {
         vm.prank(borrower);
-        protector.registerProtection(SPOKE, WETH_ID, USDC_ID, TRIGGER_HF, target, discount, 0);
+        _setPair(WETH_ID, USDC_ID, target, discount, 0);
+    }
+
+    function _setPair(uint256 collateral, uint256 debt, uint64 target, uint16 discount, uint32 expiry) internal {
+        AaveV4PositionProtector.ReservePair[] memory pairs = new AaveV4PositionProtector.ReservePair[](1);
+        pairs[0] = AaveV4PositionProtector.ReservePair(collateral, debt);
+        protector.setProtection(IAavePositionProtector.Limits(TRIGGER_HF, target, discount, expiry), pairs);
     }
 
     function _settle(Fill memory fill) internal {
-        IERC20[] memory tokens = new IERC20[](2);
-        tokens[0] = WETH;
-        tokens[1] = USDC;
-        uint256[] memory prices = new uint256[](2);
-        prices[0] = fill.order.buyAmount;
-        prices[1] = fill.spent;
-        GPv2Trade.Data[] memory trades = new GPv2Trade.Data[](1);
-        GPv2Order.Data memory order = fill.order;
-        trades[0] = GPv2Trade.Data({
-            sellTokenIndex: 0,
-            buyTokenIndex: 1,
-            receiver: order.receiver,
-            sellAmount: order.sellAmount,
-            buyAmount: order.buyAmount,
-            validTo: order.validTo,
-            appData: order.appData,
-            feeAmount: 0,
-            flags: GPv2TradeEncoder.encodeFlags(order, GPv2Signing.Scheme.Eip1271),
-            executedAmount: order.buyAmount,
-            signature: abi.encodePacked(address(protector), fill.signature)
-        });
-
-        GPv2Interaction.Data[][3] memory interactions;
-        bytes memory settlement = abi.encodeCall(GPv2Settlement.settle, (tokens, prices, trades, interactions));
-        Loan.Data[] memory loans = new Loan.Data[](1);
-        loans[0] = Loan.Data(PRINCIPAL, address(protector), address(LENDER), address(USDC));
-
-        vm.prank(SOLVER);
-        ROUTER.flashLoanAndSettle(loans, settlement);
+        _settle(fill, address(LENDER), SOLVER);
     }
 
     function _previewFill(uint256 sellLimit) internal view returns (Fill memory fill) {
         uint256 premium = PRINCIPAL * LENDER.FLASHLOAN_PREMIUM_TOTAL() / 10_000;
         bytes memory input = abi.encode(
             AavePositionProtectionHandler.Quote(
-                WETH, USDC, sellLimit, PRINCIPAL + premium, keccak256("fork quote"), uint32(block.timestamp + 5 minutes)
-            )
+                WETH, USDC, sellLimit, PRINCIPAL + premium, PAIR_ID, uint32(block.timestamp + 5 minutes)
+            ),
+            bytes("")
         );
-        (fill.order, fill.signature) =
-            REGISTRY.getTradeableOrderWithSignature(address(protector), orderParams, input, new bytes32[](0));
-        fill.uid = new bytes(56);
-        GPv2Order.packOrderUidParams(
-            fill.uid, GPv2Order.hash(fill.order, SETTLEMENT.domainSeparator()), address(protector), fill.order.validTo
-        );
-        fill.spent = WETH_SOLD;
+        return _preview(address(protector), input, PRINCIPAL, WETH_SOLD);
     }
 }

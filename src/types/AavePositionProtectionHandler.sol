@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0
 pragma solidity ^0.8.30;
 
+import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
+import {ComposableCoW} from "../ComposableCoW.sol";
 import {IAavePositionProtector} from "../aave/interfaces/IAavePositionProtector.sol";
 import {GPv2Order} from "cowprotocol/contracts/libraries/GPv2Order.sol";
 
@@ -30,10 +32,24 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
         uint256 sellAmount;
         /// @notice Total debt token amount to buy, in token base units.
         uint256 buyAmount;
-        /// @notice Hash of the app data document submitted to the Orderbook.
-        bytes32 appData;
+        /// @notice Hash of the market and the two approved assets or reserve IDs.
+        bytes32 pairId;
         /// @notice Unix timestamp when the CoW order expires.
         uint32 validTo;
+    }
+
+    /// @notice Extract the pair from the same ERC-1271 payload that ComposableCoW verifies during settlement.
+    function tradePairId(bytes calldata signature) external pure returns (bytes32) {
+        (, ComposableCoW.PayloadStruct memory payload) =
+            abi.decode(signature[20:], (GPv2Order.Data, ComposableCoW.PayloadStruct));
+        return abi.decode(payload.offchainInput, (Quote)).pairId;
+    }
+
+    /// @notice Commit to the exact pair in the signed order, even when V4 reserves share a token.
+    /// @param pairId Stable ID from the Protector.
+    /// @param suffix The rest of the Orderbook JSON after the appCode field and comma.
+    function appDataHash(bytes32 pairId, bytes memory suffix) public pure returns (bytes32) {
+        return keccak256(abi.encodePacked('{"appCode":"aave-', Strings.toHexString(uint256(pairId), 32), '",', suffix));
     }
 
     /// @inheritdoc IConditionalOrderGenerator
@@ -46,9 +62,9 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
         // Watchtower must supply an encoded quote.
         if (offchainInput.length == 0) revert IConditionalOrder.PollTryNextBlock("repayment quote required");
 
-        // Quote has six static ABI words.
-        require(offchainInput.length == 6 * 32, InvalidOrderLength());
-        Quote memory quote = abi.decode(offchainInput, (Quote));
+        // Six quote words, the offset and length of the app data suffix, and its padded bytes.
+        require(offchainInput.length >= 8 * 32 && offchainInput.length % 32 == 0, InvalidOrderLength());
+        (Quote memory quote, bytes memory suffix) = abi.decode(offchainInput, (Quote, bytes));
         require(address(quote.sellToken) != address(0), ZeroSellToken());
         require(address(quote.buyToken) != address(0), ZeroBuyToken());
         require(quote.sellToken != quote.buyToken, IdenticalTokens());
@@ -59,7 +75,7 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
         // Check the current position and whether this order can start or continue.
         require(
             IAavePositionProtector(owner).isProtectionNeeded(
-                address(quote.sellToken), address(quote.buyToken), quote.validTo
+                quote.pairId, address(quote.sellToken), address(quote.buyToken), quote.validTo
             ),
             IConditionalOrder.PollTryNextBlock("position ineligible")
         );
@@ -71,7 +87,7 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
             sellAmount: quote.sellAmount,
             buyAmount: quote.buyAmount,
             validTo: quote.validTo,
-            appData: quote.appData,
+            appData: appDataHash(quote.pairId, suffix),
             feeAmount: 0, // Watchtower includes the CoW fee in sellAmount.
             kind: GPv2Order.KIND_BUY,
             partiallyFillable: true,

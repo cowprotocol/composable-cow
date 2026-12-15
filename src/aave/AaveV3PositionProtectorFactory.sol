@@ -11,9 +11,12 @@ import {ComposableCoW} from "../ComposableCoW.sol";
 import {IConditionalOrder} from "../interfaces/IConditionalOrder.sol";
 import {AaveV3PositionProtector} from "./AaveV3PositionProtector.sol";
 
-/// @notice Deploys one Protector per borrower for each set of contract addresses.
+/// @notice Deploys one Protector per borrower and market.
 /// @author CoW Foundation
 contract AaveV3PositionProtectorFactory {
+    /// @notice The borrower already has a Protector with different dependencies for this market.
+    error ConflictingDeployment();
+
     /// @notice Emitted when the factory deploys a new Protector.
     /// @param borrower Borrower who owns the Protector.
     /// @param protector Address of the new Protector.
@@ -21,6 +24,7 @@ contract AaveV3PositionProtectorFactory {
 
     /// @notice Protectors deployed by each borrower, in deployment order.
     mapping(address borrower => address[]) internal protectors;
+    mapping(address borrower => mapping(address market => address)) private byMarket;
 
     struct Dependencies {
         IConditionalOrder handler;
@@ -29,18 +33,23 @@ contract AaveV3PositionProtectorFactory {
         IAaveFlashLender flashLender;
         IFlashLoanRouter router;
         IPoolAddressesProviderRegistry providerRegistry;
+        address market;
     }
 
-    /// @notice Deploys the caller's Protector if they do not already have one for these addresses.
+    /// @notice Deploys the caller's Protector or reuses it if all dependencies match.
     /// @param deps Contract addresses to deploy with.
     /// @return The caller's new or existing Protector.
     function deploy(Dependencies calldata deps) external returns (AaveV3PositionProtector) {
         bytes memory initCode = _initCode(msg.sender, deps);
         address protector = Create2.computeAddress(0, keccak256(initCode));
-        if (protector.code.length == 0) {
-            protector = Create2.deploy(0, 0, initCode);
+        address existing = byMarket[msg.sender][deps.market];
+        if (existing == address(0)) {
+            byMarket[msg.sender][deps.market] = protector;
+            Create2.deploy(0, 0, initCode);
             protectors[msg.sender].push(protector);
             emit ProtectorDeployed(msg.sender, protector);
+        } else {
+            require(existing == protector, ConflictingDeployment());
         }
         return AaveV3PositionProtector(protector);
     }
@@ -71,7 +80,8 @@ contract AaveV3PositionProtectorFactory {
                 deps.flashLender,
                 deps.router,
                 borrower,
-                deps.providerRegistry
+                deps.providerRegistry,
+                deps.market
             )
         );
     }
