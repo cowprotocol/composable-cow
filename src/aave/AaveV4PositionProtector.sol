@@ -60,16 +60,16 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
 
     /// @notice Saves the borrower's config for this pair.
     /// @param spoke Where the borrower holds the position.
-    /// @param collateralId ID of the reserve to sell from.
-    /// @param debtId ID of the reserve to repay.
+    /// @param collateralReserveId_ ID of the reserve to sell from.
+    /// @param debtReserveId_ ID of the reserve to repay.
     /// @param triggerHF Each fill requires a health factor at or below this value (1 is written as 1e18).
     /// @param targetHF Minimum health factor after the final fill (1 is written as 1e18).
     /// @param maxOraclePriceDiscountBps How far below the oracle price the sale can go, in basis points.
     /// @param expiry Unix time when the config ends, or zero to keep it open.
-    function registerProtection(
+    function setProtection(
         ISpoke spoke,
-        uint256 collateralId,
-        uint256 debtId,
+        uint256 collateralReserveId_,
+        uint256 debtReserveId_,
         uint64 triggerHF,
         uint64 targetHF,
         uint16 maxOraclePriceDiscountBps,
@@ -79,12 +79,12 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         require(_managerEnabled(spoke, address(GIVER)) && _managerEnabled(spoke, address(TAKER)), UnsupportedPosition());
 
         // Read both tokens before replacing the stored reserve IDs.
-        IERC20 collateralToken = IERC20(_reserve(spoke, collateralId).underlying);
-        IERC20 debtToken = IERC20(_reserve(spoke, debtId).underlying);
-        collateralReserveId = collateralId;
-        debtReserveId = debtId;
+        IERC20 collateralToken = IERC20(_reserve(spoke, collateralReserveId_).underlying);
+        IERC20 debtToken = IERC20(_reserve(spoke, debtReserveId_).underlying);
+        collateralReserveId = collateralReserveId_;
+        debtReserveId = debtReserveId_;
 
-        _registerProtection(
+        _setProtection(
             PositionProtectionConfig(
                 address(spoke), expiry, collateralToken, triggerHF, debtToken, targetHF, maxOraclePriceDiscountBps
             )

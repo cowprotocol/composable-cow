@@ -21,7 +21,7 @@ contract WatchtowerV4ForkTest is AaveV4ForkFixture {
         cap = target == 1.7 ether ? uint192(0.05 ether) : WITHDRAW_CAP;
         vm.prank(borrower);
         TAKER.approveWithdraw(address(SPOKE), WETH_ID, address(protector), cap);
-        _registerProtection(target, DISCOUNT_BPS);
+        _setProtection(target, DISCOUNT_BPS);
         if (vm.envOr("WATCHTOWER_WITHDRAW", false)) _withdraw();
         assertEq(SPOKE.getUserAccountData(borrower).activeCollateralCount, 2);
         assertEq(SPOKE.getUserAccountData(borrower).borrowCount, 2);

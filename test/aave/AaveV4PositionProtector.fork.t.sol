@@ -110,15 +110,15 @@ abstract contract AaveV4ForkFixture is Test {
         TAKER.approveWithdraw(address(SPOKE), WETH_ID, address(protector), WITHDRAW_CAP);
         vm.stopPrank();
 
-        _registerProtection(TARGET_HF, DISCOUNT_BPS);
+        _setProtection(TARGET_HF, DISCOUNT_BPS);
 
         // Pre-fund Settlement with USDC for the largest fill in this suite.
         deal(address(USDC), address(SETTLEMENT), USDC.balanceOf(address(SETTLEMENT)) + usdcDebt);
     }
 
-    function _registerProtection(uint64 target, uint16 discount) internal {
+    function _setProtection(uint64 targetHF, uint16 maxOraclePriceDiscountBps) internal {
         vm.prank(borrower);
-        protector.registerProtection(SPOKE, WETH_ID, USDC_ID, TRIGGER_HF, target, discount, 0);
+        protector.setProtection(SPOKE, WETH_ID, USDC_ID, TRIGGER_HF, targetHF, maxOraclePriceDiscountBps, 0);
     }
 
     function _settle(Fill memory fill, uint256 principal) internal {
@@ -218,7 +218,7 @@ contract AaveV4PositionProtectorForkTest is AaveV4ForkFixture {
 
         // The same Protector can switch pairs without changing the borrower's other reserves.
         vm.prank(borrower);
-        protector.registerProtection(SPOKE, WSTETH_ID, GHO_ID, TRIGGER_HF, TARGET_HF, DISCOUNT_BPS, 0);
+        protector.setProtection(SPOKE, WSTETH_ID, GHO_ID, TRIGGER_HF, TARGET_HF, DISCOUNT_BPS, 0);
         quote = protector.quoteInputs();
         assertEq(protector.collateralReserveId(), WSTETH_ID);
         assertEq(protector.debtReserveId(), GHO_ID);
@@ -228,7 +228,7 @@ contract AaveV4PositionProtectorForkTest is AaveV4ForkFixture {
 
     function test_success_protectsPositionThatStartsBelowLiquidationThreshold() external onFork {
         uint64 target = 1.25 ether;
-        _registerProtection(target, DISCOUNT_BPS);
+        _setProtection(target, DISCOUNT_BPS);
 
         // A lower WETH price takes the health factor below 1.
         IPriceOracle oracle = IPriceOracle(SPOKE.ORACLE());
@@ -269,7 +269,7 @@ contract AaveV4PositionProtectorForkTest is AaveV4ForkFixture {
 
     function test_revertWhen_BorrowerOnly_otherAccountRegistersProtection() external onFork {
         vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
-        protector.registerProtection(SPOKE, WETH_ID, USDC_ID, TRIGGER_HF, TARGET_HF, DISCOUNT_BPS, 0);
+        protector.setProtection(SPOKE, WETH_ID, USDC_ID, TRIGGER_HF, TARGET_HF, DISCOUNT_BPS, 0);
     }
 
     function test_revertWhen_IneligibleHealthFactor_borrowerRepaysAfterQuote() external onFork {
@@ -293,14 +293,12 @@ contract AaveV4PositionProtectorForkTest is AaveV4ForkFixture {
     function test_revertWhen_InvalidOrderExpiry_orderOutlivesConfigOrExpiresNow() external onFork {
         Fill memory fill = _previewFill(SELL_LIMIT);
         vm.prank(borrower);
-        protector.registerProtection(
-            SPOKE, WETH_ID, USDC_ID, TRIGGER_HF, TARGET_HF, DISCOUNT_BPS, fill.order.validTo - 1
-        );
+        protector.setProtection(SPOKE, WETH_ID, USDC_ID, TRIGGER_HF, TARGET_HF, DISCOUNT_BPS, fill.order.validTo - 1);
 
         vm.expectRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
         _settle(fill);
 
-        _registerProtection(TARGET_HF, DISCOUNT_BPS);
+        _setProtection(TARGET_HF, DISCOUNT_BPS);
         vm.warp(fill.order.validTo);
         vm.expectRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
         _settle(fill);
@@ -316,7 +314,7 @@ contract AaveV4PositionProtectorForkTest is AaveV4ForkFixture {
         // Restore the cap, then require the oracle price for the WETH to USDC sale.
         vm.prank(borrower);
         TAKER.approveWithdraw(address(SPOKE), WETH_ID, address(protector), WITHDRAW_CAP);
-        _registerProtection(TARGET_HF, 0);
+        _setProtection(TARGET_HF, 0);
         fill.spent = SELL_LIMIT;
         vm.expectPartialRevert(IAavePositionProtector.PriceBelowOracleFloor.selector);
         _settle(fill);
@@ -342,7 +340,7 @@ contract AaveV4PositionProtectorForkTest is AaveV4ForkFixture {
 
         // With the cap restored, one wei still cannot buy a supply share.
         assertTrue(vm.revertToState(snapshot));
-        _registerProtection(TRIGGER_HF + 1, 1000);
+        _setProtection(TRIGGER_HF + 1, 1000);
         fill = _previewFill(SELL_LIMIT);
         fill.spent = SELL_LIMIT - 1;
         _settle(fill);
@@ -385,7 +383,7 @@ contract AaveV4PositionProtectorForkTest is AaveV4ForkFixture {
     }
 
     function test_revertWhen_TargetHealthFactorMissed_walletRefundLeavesTooLittleCollateral() external onFork {
-        _registerProtection(UNREACHABLE_TARGET_HF, DISCOUNT_BPS);
+        _setProtection(UNREACHABLE_TARGET_HF, DISCOUNT_BPS);
         _disableCollateralDeposits();
         uint256 balance = WETH.balanceOf(borrower);
         uint256 debt = SPOKE.getUserTotalDebt(USDC_ID, borrower);
@@ -432,7 +430,7 @@ contract AaveV4PositionProtectorForkTest is AaveV4ForkFixture {
     function _assertManagerUnavailable() internal {
         assertEq(protector.quoteInputs().position.collateralBalance, 0);
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
-        _registerProtection(TARGET_HF, DISCOUNT_BPS);
+        _setProtection(TARGET_HF, DISCOUNT_BPS);
         vm.clearMockedCalls();
     }
 
