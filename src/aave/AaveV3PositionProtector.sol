@@ -51,7 +51,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
 
     /// @notice Sets the borrower's protection config. The borrower can supply collateral and approve its aTokens later.
     /// @param newConfig The Pool, collateral and debt assets, health factor limits, price discount and expiry.
-    function registerProtection(PositionProtectionConfig calldata newConfig) external onlyBorrower whenIdle {
+    function setProtection(PositionProtectionConfig calldata newConfig) external onlyBorrower whenIdle {
         // A registered Aave market must identify this Pool as its own.
         IPool pool = IPool(newConfig.market);
         require(_isRegisteredPool(pool), UnsupportedPosition());
@@ -61,7 +61,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         IERC20 variableDebtToken = _variableDebtToken(pool, newConfig.debtToken);
         require(address(aToken) != address(0) && address(variableDebtToken) != address(0), UnsupportedPosition());
 
-        _registerProtection(newConfig);
+        _setProtection(newConfig);
     }
 
     /// @inheritdoc BaseAavePositionProtector

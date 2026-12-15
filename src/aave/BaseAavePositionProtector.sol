@@ -300,9 +300,9 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     }
 
     /// @notice The borrower can set a config before borrowing or approving collateral, and change it later.
-    /// @dev Each adapter declares registerProtection in its own interface and applies onlyBorrower and whenIdle at entry.
+    /// @dev Each adapter declares setProtection in its own interface and applies onlyBorrower and whenIdle at entry.
     /// @param newConfig Market, tokens and limits chosen in the adapter.
-    function _registerProtection(PositionProtectionConfig memory newConfig) internal {
+    function _setProtection(PositionProtectionConfig memory newConfig) internal {
         require(
             newConfig.market != address(0) && newConfig.triggerHF > MIN_HEALTH_FACTOR
                 && newConfig.targetHF > newConfig.triggerHF
