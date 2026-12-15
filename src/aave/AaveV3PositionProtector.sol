@@ -57,20 +57,19 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
 
     /// @notice Replaces the borrower's limits and ordered pairs. The borrower can approve aTokens later.
     function setProtection(Limits calldata limits, TokenPair[] calldata pairs) external onlyBorrower whenIdle {
+        // A registered Aave market must identify this Pool as its own.
         IPool pool = IPool(MARKET);
         require(_isRegisteredPool(pool), UnsupportedPosition());
 
-        _beginProtection(limits);
+        Pair[] memory assets = new Pair[](pairs.length);
         for (uint256 i; i < pairs.length; ++i) {
             TokenPair calldata pair = pairs[i];
-            require(
-                address(_aToken(pool, pair.collateralToken)) != address(0)
-                    && address(_variableDebtToken(pool, pair.debtToken)) != address(0),
-                UnsupportedPosition()
-            );
-            _addPair(Pair(pair.collateralToken, pair.debtToken, 0, 0));
+            IERC20 aToken = _aToken(pool, pair.collateralToken);
+            IERC20 variableDebtToken = _variableDebtToken(pool, pair.debtToken);
+            require(address(aToken) != address(0) && address(variableDebtToken) != address(0), UnsupportedPosition());
+            assets[i] = Pair(pair.collateralToken, pair.debtToken, 0, 0);
         }
-        _finishProtection();
+        _setProtection(limits, assets);
     }
 
     /// @inheritdoc BaseAavePositionProtector

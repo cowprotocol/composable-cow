@@ -56,10 +56,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     bytes32 internal transient activePair;
     Limits private limits;
 
-    // Reuse slots across edits. An index is valid only if the current list still contains that ID there.
-    uint256 private pairCount;
-    mapping(uint256 index => bytes32) private orderedIds;
-    mapping(bytes32 id => uint256) private indexOf;
+    bytes32[] private orderedIds;
     mapping(bytes32 id => Pair) private approved;
 
     /// @notice Only the borrower can change protection.
@@ -104,8 +101,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
     /// @inheritdoc IAavePositionProtector
     function cancel() external override onlyBorrower whenIdle {
-        // Clear the config before removing the standing order.
-        pairCount = 0;
+        // Clearing the shared limits disables every pair until the next edit.
         delete limits;
         composableCoW.remove(composableCoW.hash(_orderParams()));
     }
@@ -115,7 +111,10 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         external
         override
     {
+        // A loan needs a config that exists and has time left.
         require(isProtectionActive(), InvalidConfig());
+
+        // Only the router may borrow this debt token from the configured lender.
         require(
             msg.sender == address(FLASHLOAN_ROUTER) && lender == address(FLASH_LENDER) && activePhase == LoanPhase.Idle
                 && amount != 0,
@@ -263,41 +262,35 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
     /// @inheritdoc IAavePositionProtector
     function isProtectionActive() public view override returns (bool) {
-        return pairCount != 0 && (limits.expiry == 0 || block.timestamp < limits.expiry);
+        return _isProtectionActive(MARKET, limits.expiry);
     }
 
     /// @inheritdoc IAavePositionProtector
-    function pairIds() external view override returns (bytes32[] memory ids) {
-        uint256 count = isProtectionActive() ? pairCount : 0;
-        ids = new bytes32[](count);
-        for (uint256 i; i < count; ++i) {
-            ids[i] = orderedIds[i];
-        }
+    function pairIds() external view override returns (bytes32[] memory) {
+        return isProtectionActive() ? orderedIds : new bytes32[](0);
     }
 
     /// @inheritdoc IAavePositionProtector
-    function config() external view override returns (PositionProtectionConfig memory result) {
-        if (pairCount != 0) result = _config(orderedIds[0]);
+    function config() external view override returns (address, uint32, IERC20, uint64, IERC20, uint64, uint16) {
+        PositionProtectionConfig memory p;
+        if (limits.triggerHF != 0) p = _config(orderedIds[0]);
+        return
+            (p.market, p.expiry, p.collateralToken, p.triggerHF, p.debtToken, p.targetHF, p.maxOraclePriceDiscountBps);
     }
 
-    function _contains(bytes32 id) private view returns (bool) {
-        uint256 index = indexOf[id];
-        return index < pairCount && orderedIds[index] == id;
-    }
-
-    function _config(bytes32 id) private view returns (PositionProtectionConfig memory) {
+    /// @dev Combine the selected tokens and reserve IDs with the one set of borrower limits.
+    function _config(bytes32 id) private view returns (PositionProtectionConfig memory result) {
         Pair storage pair = approved[id];
-        return PositionProtectionConfig(
-            MARKET,
-            limits.expiry,
-            pair.collateralToken,
-            limits.triggerHF,
-            pair.debtToken,
-            limits.targetHF,
-            limits.maxOraclePriceDiscountBps,
-            pair.collateralReserveId,
-            pair.debtReserveId
-        );
+        if (address(pair.collateralToken) == address(0)) return result;
+        result.market = MARKET;
+        result.expiry = limits.expiry;
+        result.triggerHF = limits.triggerHF;
+        result.targetHF = limits.targetHF;
+        result.maxOraclePriceDiscountBps = limits.maxOraclePriceDiscountBps;
+        result.collateralToken = pair.collateralToken;
+        result.debtToken = pair.debtToken;
+        result.collateralReserveId = pair.collateralReserveId;
+        result.debtReserveId = pair.debtReserveId;
     }
 
     /// @inheritdoc IAavePositionProtector
@@ -307,14 +300,16 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         override
         returns (bool)
     {
-        // The selected trade passed the position and token checks before borrowing.
+        // The position already passed the trigger check before the flash loan.
         if (activePhase == LoanPhase.Settling) return pairId == activePair;
-        if (activePhase != LoanPhase.Idle || !isProtectionActive() || !_contains(pairId)) return false;
+        if (activePhase != LoanPhase.Idle) return false;
 
         PositionProtectionConfig memory currentConfig = _config(pairId);
+
         if (sellToken != address(currentConfig.collateralToken) || buyToken != address(currentConfig.debtToken)) {
             return false;
         }
+        if (!_isProtectionActive(currentConfig.market, currentConfig.expiry)) return false;
         if (validTo <= block.timestamp || (currentConfig.expiry != 0 && validTo > currentConfig.expiry)) {
             return false;
         }
@@ -345,8 +340,8 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
     /// @inheritdoc IAavePositionProtector
     function quoteInputs(bytes32 pairId) external view override returns (PositionQuoteData memory inputs) {
-        if (!isProtectionActive() || !_contains(pairId)) return inputs;
         PositionProtectionConfig memory currentConfig = _config(pairId);
+        if (!_isProtectionActive(currentConfig.market, currentConfig.expiry)) return inputs;
 
         inputs.config = currentConfig;
         inputs.position = _position(currentConfig);
@@ -361,37 +356,38 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         inputs.flashLoanFeeBps = FLASH_LENDER.FLASHLOAN_PREMIUM_TOTAL();
     }
 
-    function _beginProtection(Limits memory terms) internal {
+    /// @notice The borrower can set a config before borrowing or approving collateral, and change it later.
+    /// @dev Each adapter declares setProtection in its own interface and applies onlyBorrower and whenIdle at entry.
+    function _setProtection(Limits calldata newConfig, Pair[] memory pairs) internal {
         require(
-            terms.triggerHF > MIN_HEALTH_FACTOR && terms.targetHF > terms.triggerHF
-                && terms.maxOraclePriceDiscountBps < ConditionalOrdersUtilsLib.MAX_BPS
-                && (terms.expiry == 0 || block.timestamp < terms.expiry),
+            pairs.length != 0 && newConfig.triggerHF > MIN_HEALTH_FACTOR && newConfig.targetHF > newConfig.triggerHF
+                && newConfig.maxOraclePriceDiscountBps < ConditionalOrdersUtilsLib.MAX_BPS
+                && (newConfig.expiry == 0 || block.timestamp < newConfig.expiry),
             InvalidConfig()
         );
-        limits = terms;
-        pairCount = 0;
-    }
+        for (uint256 i; i < orderedIds.length; ++i) {
+            delete approved[orderedIds[i]];
+        }
 
-    function _addPair(Pair memory pair) internal {
-        require(
-            address(pair.collateralToken) != address(0) && address(pair.debtToken) != address(0)
-                && pair.collateralToken != pair.debtToken,
-            UnsupportedPosition()
-        );
-        // Two valid V4 reserves always have distinct IDs. V3 uses token addresses instead.
-        bytes32 id = pair.collateralReserveId == 0 && pair.debtReserveId == 0
-            ? keccak256(abi.encode(MARKET, pair.collateralToken, pair.debtToken))
-            : keccak256(abi.encode(MARKET, pair.collateralReserveId, pair.debtReserveId));
-        require(!_contains(id), InvalidConfig());
-
-        uint256 index = pairCount++;
-        orderedIds[index] = id;
-        indexOf[id] = index;
-        approved[id] = pair;
-    }
-
-    function _finishProtection() internal {
-        require(pairCount != 0, InvalidConfig());
+        bytes32[] memory ids = new bytes32[](pairs.length);
+        for (uint256 i; i < pairs.length; ++i) {
+            Pair memory pair = pairs[i];
+            require(
+                address(pair.collateralToken) != address(0) && address(pair.debtToken) != address(0)
+                    && pair.collateralToken != pair.debtToken,
+                UnsupportedPosition()
+            );
+            // V3 has no reserve IDs. A V4 pair always has two distinct reserve IDs.
+            bytes32 id = pair.collateralReserveId == 0 && pair.debtReserveId == 0
+                ? keccak256(abi.encode(MARKET, pair.collateralToken, pair.debtToken))
+                : keccak256(abi.encode(MARKET, pair.collateralReserveId, pair.debtReserveId));
+            require(address(approved[id].collateralToken) == address(0), InvalidConfig());
+            approved[id] = pair;
+            ids[i] = id;
+        }
+        // Save the config before registering the standing order.
+        limits = newConfig;
+        orderedIds = ids;
         composableCoW.create(_orderParams(), true);
     }
 
@@ -430,9 +426,10 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
             if (scheme != GPv2Signing.Scheme.Eip1271) continue;
 
             activePair = AavePositionProtectionHandler(address(HANDLER)).tradePairId(trade.signature);
-            require(_contains(activePair), InvalidConfig());
             currentConfig = _config(activePair);
+            require(currentConfig.market != address(0), InvalidConfig());
 
+            // Sell the config's collateral token and buy its debt token.
             require(
                 tokens[trade.sellTokenIndex] == address(currentConfig.collateralToken)
                     && tokens[trade.buyTokenIndex] == address(currentConfig.debtToken),
@@ -458,11 +455,8 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
             order.buyAmount = trade.buyAmount;
             order.validTo = trade.validTo;
             order.appData = trade.appData;
-            return (
-                trade,
-                abi.encodePacked(GPv2Order.hash(order, SETTLEMENT.domainSeparator()), address(this), trade.validTo),
-                currentConfig
-            );
+            uid = abi.encodePacked(GPv2Order.hash(order, SETTLEMENT.domainSeparator()), address(this), trade.validTo);
+            return (trade, uid, currentConfig);
         }
         revert InvalidLoan();
     }
@@ -503,6 +497,14 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
         uint256 refunded = _refundUnusedCollateral(currentConfig, unused);
         return withdrawn > refunded ? withdrawn - refunded : 0;
+    }
+
+    /// @notice Checks that the config exists and has time left.
+    /// @param market Market address, or zero for no config.
+    /// @param expiry When the config expires, or zero for no expiry.
+    /// @return True if the config exists and has time left.
+    function _isProtectionActive(address market, uint32 expiry) internal view returns (bool) {
+        return limits.triggerHF != 0 && market != address(0) && (expiry == 0 || block.timestamp < expiry);
     }
 
     /// @notice Returns the parameters for this protector's standing order.

@@ -178,10 +178,6 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         pairs[1].debtToken = pairs[1].collateralToken;
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
         protector.setProtection(_limits(), pairs);
-
-        pairs[1].debtToken = OZToken(address(0));
-        vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
-        protector.setProtection(_limits(), pairs);
         vm.stopPrank();
 
         assertEq(protector.pairIds().length, 1);
@@ -192,31 +188,14 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         IAavePositionProtector.Pair[] memory pairs = _pairs(2);
         // Both tokens remain approved, but only in separate pairs.
         pairs[1].collateralToken = OZToken(address(token2));
-        vm.prank(BORROWER);
+        vm.startPrank(BORROWER);
+        protector.cancel();
         protector.setProtection(_limits(), pairs);
+        vm.stopPrank();
 
         assertFalse(protector.isProtectionNeeded(pairId, address(token0), address(token1), ORDER_VALID_TO));
         assertEq(protector.quoteInputs(pairId).config.market, address(0));
         _expectFillRevert(IAavePositionProtector.InvalidConfig.selector);
-    }
-
-    function test_reorderingKeepsTheRemainderAndSharesCollateralAllowance() external {
-        (GPv2Trade.Data[] memory trades, bytes memory uid) = _firstPartialFill(TARGET_HF);
-        protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
-        vm.prank(BORROWER);
-        protector.setProtection(_limits(), _pairs(2));
-
-        bytes32[] memory ids = protector.pairIds();
-        assertEq(ids[1], pairId);
-        uint256 remaining = token0.allowance(BORROWER, address(protector));
-        assertLt(remaining, INITIAL_COLLATERAL);
-        assertEq(protector.quoteInputs(ids[0]).position.allowance, remaining);
-        assertEq(protector.quoteInputs(ids[1]).position.allowance, remaining);
-
-        trades[0].executedAmount = 20;
-        GPv2Interaction.Data[][3] memory interactions;
-        _fill(trades, interactions, 16);
-        assertEq(settlement.filledAmount(uid), BUY_AMOUNT);
     }
 
     function test_sameTokensCannotRedirectAnOrderToDifferentReserves() external {
@@ -241,22 +220,13 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         _fill(trades);
     }
 
-    // Run with --isolate -vvvv to compare individual calls, including settlement of the last pair.
-    function test_gas_onePair() external {
-        _benchmark(1);
-    }
-
-    function test_gas_32Pairs() external {
-        _benchmark(32);
-    }
-
-    function _benchmark(uint256 count) internal {
-        _openPosition(count);
+    function test_lastOf32PairsCanSettleBeforeExpiry() external {
+        _openPosition(32);
         _assertRescueAt(LIQUIDATION_THRESHOLD);
         IAavePositionProtector.Limits memory limits = _limits();
         limits.expiry = uint32(block.timestamp + 1 seconds);
         vm.prank(BORROWER);
-        protector.setProtection(limits, _pairs(count));
+        protector.setProtection(limits, _pairs(32));
         vm.warp(limits.expiry);
         vm.prank(BORROWER);
         protector.cancel();
@@ -267,7 +237,8 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         vm.prank(BORROWER);
         protector.cancel();
 
-        assertEq(protector.config().market, address(0));
+        (address market,,,,,,) = protector.config();
+        assertEq(market, address(0));
         assertEq(protector.pairIds().length, 0);
         assertFalse(protector.isProtectionActive());
     }
@@ -282,11 +253,11 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         vm.warp(limits.expiry);
 
         // The config has expired, but the registry still holds the order.
-        IAavePositionProtector.PositionProtectionConfig memory config = protector.config();
-        assertEq(config.market, address(this));
-        assertEq(config.expiry, limits.expiry);
-        assertEq(address(config.collateralToken), address(token0));
-        assertEq(address(config.debtToken), address(token1));
+        (address market, uint32 expiry, OZToken collateral,, OZToken debt,,) = protector.config();
+        assertEq(market, address(this));
+        assertEq(expiry, limits.expiry);
+        assertEq(address(collateral), address(token0));
+        assertEq(address(debt), address(token1));
         assertFalse(protector.isProtectionActive());
         assertEq(protector.quoteInputs(pairId).config.market, address(0));
         assertTrue(registry.singleOrders(address(protector), key));
@@ -540,10 +511,9 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
     // Settlement calls this interaction while the loan is open.
     function checkRegistrationLocked() external {
-        IAavePositionProtector.Limits memory limits = _limits();
         vm.prank(BORROWER);
         vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
-        protector.setProtection(limits, _pairs(1));
+        protector.setProtection(_limits(), _pairs(1));
 
         vm.prank(BORROWER);
         vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
@@ -750,8 +720,16 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         _fill(trades, interactions, 16);
 
         limits.triggerHF = TRIGGER_HF - 1;
+        // Re-register the partially filled pair second. Both pairs spend the remaining allowance.
         vm.prank(BORROWER);
-        protector.setProtection(limits, _pairs(1));
+        protector.setProtection(limits, _pairs(2));
+        bytes32[] memory ids = protector.pairIds();
+        assertEq(ids[1], pairId);
+        uint256 remaining = token0.allowance(BORROWER, address(protector));
+        assertLt(remaining, INITIAL_COLLATERAL);
+        assertEq(protector.quoteInputs(ids[0]).position.allowance, remaining);
+        assertEq(protector.quoteInputs(ids[1]).position.allowance, remaining);
+
         protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
         vm.expectRevert(abi.encodeWithSelector(IAavePositionProtector.IneligibleHealthFactor.selector, TRIGGER_HF));
         _fill(trades, interactions, 16);

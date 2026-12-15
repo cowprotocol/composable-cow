@@ -3,6 +3,7 @@ pragma solidity ^0.8.30;
 
 import {GPv2Order} from "cowprotocol/contracts/libraries/GPv2Order.sol";
 import {IERC20} from "cowprotocol/contracts/interfaces/IERC20.sol";
+import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 import {Test} from "forge-std/Test.sol";
 
 import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
@@ -105,22 +106,13 @@ contract AavePositionProtectionHandlerTest is Test {
         assertEq(order.sellAmount, quote.sellAmount);
         assertEq(order.buyAmount, quote.buyAmount);
         assertEq(order.validTo, quote.validTo);
-        assertEq(order.appData, handler.appDataHash(quote.pairId, suffix));
+        string memory code = Strings.toHexString(uint256(quote.pairId), 32);
+        assertEq(order.appData, keccak256(abi.encodePacked('{"appCode":"aave-', code, '",', suffix)));
         assertEq(order.feeAmount, 0);
         assertEq(order.kind, GPv2Order.KIND_BUY);
         assertTrue(order.partiallyFillable);
         assertEq(order.sellTokenBalance, GPv2Order.BALANCE_ERC20);
         assertEq(order.buyTokenBalance, GPv2Order.BALANCE_ERC20);
-    }
-
-    function test_appDataBindsReservePairAndLoanMetadata() external {
-        bytes memory suffix = bytes('"metadata":{}}');
-        assertEq(
-            handler.appDataHash(bytes32(uint256(42)), suffix),
-            keccak256(
-                '{"appCode":"aave-0x000000000000000000000000000000000000000000000000000000000000002a","metadata":{}}'
-            )
-        );
     }
 
     /// @notice Checks that an invalid quote takes precedence over a Protector rejection.

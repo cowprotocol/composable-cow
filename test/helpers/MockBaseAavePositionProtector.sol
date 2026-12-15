@@ -31,11 +31,7 @@ contract MockBaseAavePositionProtector is BaseAavePositionProtector {
     ) BaseAavePositionProtector(handler, registry, settlement, lender, router, borrower, market) {}
 
     function setProtection(Limits calldata limits, Pair[] calldata pairs) external onlyBorrower whenIdle {
-        _beginProtection(limits);
-        for (uint256 i; i < pairs.length; ++i) {
-            _addPair(pairs[i]);
-        }
-        _finishProtection();
+        _setProtection(limits, pairs);
     }
 
     function setWithdrawalRounding(uint256 amount) external {

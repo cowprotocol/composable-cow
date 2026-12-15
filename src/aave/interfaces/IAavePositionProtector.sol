@@ -48,7 +48,7 @@ interface IAavePositionProtector {
         uint256 debtReserveId;
     }
 
-    /// @notice Market, tokens and sale limits for one pair.
+    /// @notice Market, tokens and sale limits the borrower chose.
     struct PositionProtectionConfig {
         /// @notice V3 Pool or V4 Spoke holding the borrower's position.
         address market;
@@ -121,13 +121,33 @@ interface IAavePositionProtector {
     /// @notice Unexpected balance or allowance during settlement or repayment.
     error UnexpectedTokenMovement();
 
-    /// @notice The first approved pair and shared terms, including after expiry.
-    function config() external view returns (PositionProtectionConfig memory);
+    /// @notice Returns the borrower's first pair and shared terms, even after expiry.
+    /// @return market V3 Pool or V4 Spoke, or zero if no config is registered.
+    /// @return expiry Unix time when the config ends, or zero for no expiry.
+    /// @return collateralToken Token the borrower chose to sell.
+    /// @return triggerHF Health factor at or below which a fill can execute, scaled by 1e18.
+    /// @return debtToken Token used to repay the debt.
+    /// @return targetHF Minimum health factor at the final fill, scaled by 1e18.
+    /// @return maxOraclePriceDiscountBps Largest allowed discount from the oracle price, in basis points.
+    function config()
+        external
+        view
+        returns (
+            address market,
+            uint32 expiry,
+            IERC20 collateralToken,
+            uint64 triggerHF,
+            IERC20 debtToken,
+            uint64 targetHF,
+            uint16 maxOraclePriceDiscountBps
+        );
 
     /// @notice Active pairs in borrower priority order. Each ID binds the market and both assets or reserve IDs.
     function pairIds() external view returns (bytes32[] memory);
 
-    /// @notice Returns empty inputs for a removed pair or expired protection.
+    /// @notice Checks the token pair and trigger with one read of the position.
+    /// @param pairId Approved pair ID. Inactive or unknown pairs return empty inputs.
+    /// @return inputs Config and position, plus prices and loan terms when a sale is possible.
     function quoteInputs(bytes32 pairId) external view returns (PositionQuoteData memory inputs);
 
     /// @notice Clears the config and its CoW order, even after expiry or cancellation.

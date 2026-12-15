@@ -12,12 +12,21 @@ import {ReserveFlagsMap} from "aave-v4/src/spoke/libraries/ReserveFlagsMap.sol";
 import {ISpoke, ReserveFlags} from "aave-v4/src/spoke/interfaces/ISpoke.sol";
 import {IGiverPositionManager} from "aave-v4/src/position-manager/interfaces/IGiverPositionManager.sol";
 import {ITakerPositionManager} from "aave-v4/src/position-manager/interfaces/ITakerPositionManager.sol";
-import {IERC20} from "cowprotocol/contracts/GPv2Settlement.sol";
+import {
+    GPv2Interaction,
+    GPv2Order,
+    GPv2Settlement,
+    GPv2Signing,
+    GPv2Trade,
+    IERC20
+} from "cowprotocol/contracts/GPv2Settlement.sol";
+import {Loan, IFlashLoanRouter} from "../../src/vendored/IFlashLoanRouter.sol";
 import {AavePositionProtectionHandler} from "../../src/types/AavePositionProtectionHandler.sol";
 import {AaveV4PositionProtector} from "../../src/aave/AaveV4PositionProtector.sol";
 import {IAavePositionProtector} from "../../src/aave/interfaces/IAavePositionProtector.sol";
 import {IConditionalOrder} from "../../src/interfaces/IConditionalOrder.sol";
 import {IWETH} from "../helpers/IWETH.sol";
+import {GPv2TradeEncoder} from "../vendored/GPv2TradeEncoder.sol";
 
 /// @dev Set ETH_RPC_URL to an Ethereum archive endpoint to run the fork suite.
 contract AaveV4PositionProtectorForkTest is AaveFork {
@@ -25,6 +34,7 @@ contract AaveV4PositionProtectorForkTest is AaveFork {
     IGiverPositionManager internal constant GIVER = IGiverPositionManager(0x17A54b8d6D9C68e7fa1C7112AC998EA1BA51d11e);
     ITakerPositionManager internal constant TAKER = ITakerPositionManager(0x6c044c0D3801499bCAbfAd458B70880bc518e9F7);
     IAaveFlashLender internal constant LENDER = IAaveFlashLender(0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2);
+    IFlashLoanRouter internal constant ROUTER = IFlashLoanRouter(0x9da8B48441583a2b93e2eF8213aAD0EC0b392C69);
     IWETH internal constant WETH = IWETH(0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2);
     IERC20 internal constant USDC = IERC20(0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48);
     address internal constant SOLVER = 0x95480d3f27658E73b2785D30beb0c847D78294c7;
@@ -98,7 +108,7 @@ contract AaveV4PositionProtectorForkTest is AaveFork {
         TAKER.approveWithdraw(address(SPOKE), WETH_ID, address(protector), WITHDRAW_CAP);
         vm.stopPrank();
 
-        _registerProtection(TARGET_HF, DISCOUNT_BPS);
+        _setProtection(TARGET_HF, DISCOUNT_BPS);
 
         // Pre-fund Settlement with USDC for the largest fill in this suite.
         deal(address(USDC), address(SETTLEMENT), USDC.balanceOf(address(SETTLEMENT)) + usdcDebt);
@@ -175,7 +185,7 @@ contract AaveV4PositionProtectorForkTest is AaveFork {
 
     function test_success_protectsPositionThatStartsBelowLiquidationThreshold() external onFork {
         uint64 target = 1.25 ether;
-        _registerProtection(target, DISCOUNT_BPS);
+        _setProtection(target, DISCOUNT_BPS);
 
         // A lower WETH price takes the health factor below 1.
         IPriceOracle oracle = IPriceOracle(SPOKE.ORACLE());
@@ -250,7 +260,7 @@ contract AaveV4PositionProtectorForkTest is AaveFork {
         vm.expectRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
         _settle(fill);
 
-        _registerProtection(TARGET_HF, DISCOUNT_BPS);
+        _setProtection(TARGET_HF, DISCOUNT_BPS);
         vm.warp(fill.order.validTo);
         vm.expectRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
         _settle(fill);
@@ -266,7 +276,7 @@ contract AaveV4PositionProtectorForkTest is AaveFork {
         // Restore the cap, then require the oracle price for the WETH to USDC sale.
         vm.prank(borrower);
         TAKER.approveWithdraw(address(SPOKE), WETH_ID, address(protector), WITHDRAW_CAP);
-        _registerProtection(TARGET_HF, 0);
+        _setProtection(TARGET_HF, 0);
         fill.spent = SELL_LIMIT;
         vm.expectPartialRevert(IAavePositionProtector.PriceBelowOracleFloor.selector);
         _settle(fill);
@@ -292,7 +302,7 @@ contract AaveV4PositionProtectorForkTest is AaveFork {
 
         // With the cap restored, one wei still cannot buy a supply share.
         assertTrue(vm.revertToState(snapshot));
-        _registerProtection(TRIGGER_HF + 1, 1000);
+        _setProtection(TRIGGER_HF + 1, 1000);
         fill = _previewFill(SELL_LIMIT);
         fill.spent = SELL_LIMIT - 1;
         _settle(fill);
@@ -335,7 +345,7 @@ contract AaveV4PositionProtectorForkTest is AaveFork {
     }
 
     function test_revertWhen_TargetHealthFactorMissed_walletRefundLeavesTooLittleCollateral() external onFork {
-        _registerProtection(UNREACHABLE_TARGET_HF, DISCOUNT_BPS);
+        _setProtection(UNREACHABLE_TARGET_HF, DISCOUNT_BPS);
         _disableCollateralDeposits();
         uint256 balance = WETH.balanceOf(borrower);
         uint256 debt = SPOKE.getUserTotalDebt(USDC_ID, borrower);
@@ -382,7 +392,7 @@ contract AaveV4PositionProtectorForkTest is AaveFork {
     function _assertManagerUnavailable() internal {
         assertEq(protector.quoteInputs(PAIR_ID).position.collateralBalance, 0);
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
-        _registerProtection(TARGET_HF, DISCOUNT_BPS);
+        _setProtection(TARGET_HF, DISCOUNT_BPS);
         vm.clearMockedCalls();
     }
 
@@ -470,9 +480,9 @@ contract AaveV4PositionProtectorForkTest is AaveFork {
         assertEq(hub.getSpokeConfig(reserve.assetId, address(SPOKE)).addCap, 0);
     }
 
-    function _registerProtection(uint64 target, uint16 discount) internal {
+    function _setProtection(uint64 targetHF, uint16 maxOraclePriceDiscountBps) internal {
         vm.prank(borrower);
-        _setPair(WETH_ID, USDC_ID, target, discount, 0);
+        _setPair(WETH_ID, USDC_ID, targetHF, maxOraclePriceDiscountBps, 0);
     }
 
     function _setPair(uint256 collateral, uint256 debt, uint64 target, uint16 discount, uint32 expiry) internal {
@@ -482,7 +492,35 @@ contract AaveV4PositionProtectorForkTest is AaveFork {
     }
 
     function _settle(Fill memory fill) internal {
-        _settle(fill, address(LENDER), SOLVER);
+        IERC20[] memory tokens = new IERC20[](2);
+        tokens[0] = WETH;
+        tokens[1] = USDC;
+        uint256[] memory prices = new uint256[](2);
+        prices[0] = fill.order.buyAmount;
+        prices[1] = fill.spent;
+        GPv2Trade.Data[] memory trades = new GPv2Trade.Data[](1);
+        GPv2Order.Data memory order = fill.order;
+        trades[0] = GPv2Trade.Data({
+            sellTokenIndex: 0,
+            buyTokenIndex: 1,
+            receiver: order.receiver,
+            sellAmount: order.sellAmount,
+            buyAmount: order.buyAmount,
+            validTo: order.validTo,
+            appData: order.appData,
+            feeAmount: 0,
+            flags: GPv2TradeEncoder.encodeFlags(order, GPv2Signing.Scheme.Eip1271),
+            executedAmount: order.buyAmount,
+            signature: abi.encodePacked(address(protector), fill.signature)
+        });
+
+        GPv2Interaction.Data[][3] memory interactions;
+        bytes memory settlement = abi.encodeCall(GPv2Settlement.settle, (tokens, prices, trades, interactions));
+        Loan.Data[] memory loans = new Loan.Data[](1);
+        loans[0] = Loan.Data(fill.principal, address(protector), address(LENDER), address(USDC));
+
+        vm.prank(SOLVER);
+        ROUTER.flashLoanAndSettle(loans, settlement);
     }
 
     function _previewFill(uint256 sellLimit) internal view returns (Fill memory fill) {
@@ -493,6 +531,13 @@ contract AaveV4PositionProtectorForkTest is AaveFork {
             ),
             bytes("")
         );
-        return _preview(address(protector), input, PRINCIPAL, WETH_SOLD);
+        (fill.order, fill.signature) =
+            REGISTRY.getTradeableOrderWithSignature(address(protector), orderParams, input, new bytes32[](0));
+        fill.uid = new bytes(56);
+        GPv2Order.packOrderUidParams(
+            fill.uid, GPv2Order.hash(fill.order, SETTLEMENT.domainSeparator()), address(protector), fill.order.validTo
+        );
+        fill.spent = WETH_SOLD;
+        fill.principal = PRINCIPAL;
     }
 }

@@ -24,7 +24,7 @@ contract AaveV3PositionProtectorFactory {
 
     /// @notice Protectors deployed by each borrower, in deployment order.
     mapping(address borrower => address[]) internal protectors;
-    mapping(address borrower => mapping(address market => address)) private byMarket;
+    mapping(address borrower => mapping(address market => bool)) private deployed;
 
     struct Dependencies {
         IConditionalOrder handler;
@@ -36,20 +36,18 @@ contract AaveV3PositionProtectorFactory {
         address market;
     }
 
-    /// @notice Deploys the caller's Protector or reuses it if all dependencies match.
+    /// @notice Deploys the caller's Protector if they do not already have one for these addresses.
     /// @param deps Contract addresses to deploy with.
     /// @return The caller's new or existing Protector.
     function deploy(Dependencies calldata deps) external returns (AaveV3PositionProtector) {
         bytes memory initCode = _initCode(msg.sender, deps);
         address protector = Create2.computeAddress(0, keccak256(initCode));
-        address existing = byMarket[msg.sender][deps.market];
-        if (existing == address(0)) {
-            byMarket[msg.sender][deps.market] = protector;
-            Create2.deploy(0, 0, initCode);
+        if (protector.code.length == 0) {
+            require(!deployed[msg.sender][deps.market], ConflictingDeployment());
+            deployed[msg.sender][deps.market] = true;
+            protector = Create2.deploy(0, 0, initCode);
             protectors[msg.sender].push(protector);
             emit ProtectorDeployed(msg.sender, protector);
-        } else {
-            require(existing == protector, ConflictingDeployment());
         }
         return AaveV3PositionProtector(protector);
     }

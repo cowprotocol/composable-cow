@@ -45,13 +45,6 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
         return abi.decode(payload.offchainInput, (Quote)).pairId;
     }
 
-    /// @notice Commit to the exact pair in the signed order, even when V4 reserves share a token.
-    /// @param pairId Stable ID from the Protector.
-    /// @param suffix The rest of the Orderbook JSON after the appCode field and comma.
-    function appDataHash(bytes32 pairId, bytes memory suffix) public pure returns (bytes32) {
-        return keccak256(abi.encodePacked('{"appCode":"aave-', Strings.toHexString(uint256(pairId), 32), '",', suffix));
-    }
-
     /// @inheritdoc IConditionalOrderGenerator
     function getTradeableOrder(address owner, address, bytes32, bytes calldata, bytes calldata offchainInput)
         public
@@ -87,7 +80,10 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
             sellAmount: quote.sellAmount,
             buyAmount: quote.buyAmount,
             validTo: quote.validTo,
-            appData: appDataHash(quote.pairId, suffix),
+            // Bind the exact reserves to the order even when two pairs use the same tokens.
+            appData: keccak256(
+                abi.encodePacked('{"appCode":"aave-', Strings.toHexString(uint256(quote.pairId), 32), '",', suffix)
+            ),
             feeAmount: 0, // Watchtower includes the CoW fee in sellAmount.
             kind: GPv2Order.KIND_BUY,
             partiallyFillable: true,

@@ -150,10 +150,10 @@ For a TWAP with `t0 == 0`, calling `createWithContext` again can change the star
 
 ## Aave position protection
 
-One Protector covers a borrower on one V3 Pool or V4 Spoke. The borrower can approve WETH for USDC, wstETH for USDC and WETH for GHO, in that order. This leaves wstETH for GHO unauthorized. Pairs that sell the same collateral share its withdrawal allowance.
+Each Protector covers one borrower and market. Only listed collateral and debt pairs are allowed. Pairs that sell the same collateral share its allowance.
 
-1. Call `setProtection(limits, pairs)` to register or replace all terms at once. The limits are the trigger and target health factors (scaled by 1e18), the maximum oracle discount in basis points and the expiry in Unix seconds (zero means no expiry). Use a nonempty list of distinct pairs. Registration gas grows with its length.
-2. Watchtower reads `pairIds()` in order and checks `quoteInputs(pairId)` at one block. It prices the first suitable repayment using the whole account, even below a health factor of 1.
+1. Call `setProtection(limits, pairs)` to replace the ordered list and its shared trigger, target health factor, oracle discount and expiry. Use one entry for a single pair.
+2. Watchtower reads `pairIds()` and `quoteInputs(pairId)` at one block. It uses the whole account to price the first suitable pair.
 3. The Watchtower prices a BUY for the flash loan principal and fee. A solver can fill the entire order at once or in parts.
 4. The Watchtower asks ComposableCoW for the order.
    1. The handler checks eligibility with the Protector.
@@ -167,13 +167,9 @@ One Protector covers a borrower on one V3 Pool or V4 Spoke. The borrower can app
 
 Settlement tracks the filled amount. If the first 40 of 100 units lift the health factor above the trigger, the remaining 60 can execute only if the position returns to the trigger or below before expiry.
 
-Only the borrower can edit or call `cancel()` between fills. A removed pair cannot fill. Reordering preserves each pair's identity. Restoring a pair before an order expires can make the same order eligible again under the new limits. Watchtower tracks it through expiry or closure. Cancellation leaves withdrawal allowances intact.
+The signature binds the market and both assets. Reordering cannot redirect a fill. Removing a pair stops fills until the borrower restores it. Calling `cancel()` leaves allowances intact.
 
-### Deployment and order encoding
-
-Deploy a matching handler and factory. The factory's `Dependencies` and the Protector constructor now take the market address last. Each factory reuses a borrower's deployment for that market and rejects conflicting dependencies. Existing deployments keep their old ABI. Before switching Watchtower, retire prior registrations and wait for outstanding orders to close. Update the handler address, Protector allowlist and runtime hashes. Register a single pair as a one-element list.
-
-`config()` returns the first pair's terms. Use `pairIds()` for all active pairs. Each ID is `keccak256(abi.encode(market, collateral, debt))` using V3 token addresses or V4 reserve IDs. The handler accepts `abi.encode(quote, suffix)`. The quote replaces the old app data hash with the pair ID. The handler hashes the JSON prefix `{"appCode":"aave-0x<64 lowercase hex digits>",` followed by the remaining document bytes. This binds the order to the pair even if two V4 reserves use the same underlying token.
+For upgrades, wait for old orders to close. Deploy the matching handler and factory, pass the market last in `Dependencies` and update Watchtower's addresses and code hashes. The handler takes `abi.encode(quote, suffix)`. The quote carries the pair ID and the suffix contains the JSON after the `appCode` field.
 
 ## Aave V4 position protection
 
@@ -206,24 +202,12 @@ Deploy a matching handler and factory. The factory's `Dependencies` and the Prot
 ## Aave V3 position protection
 
 1. The borrower calls `AaveV3PositionProtectorFactory.deploy(deps)` from their account.
-2. The borrower supplies each pair as two underlying token addresses, collateral first. Only variable debt qualifies and e-mode must be off. When any collateral has zero LTV, V3 restricts withdrawals of positive-LTV collateral while debt remains.
+2. List pairs by underlying token address, collateral first. V3 supports variable debt with e-mode off.
 3. The borrower approves the Protector to spend their aToken, such as aWETH. The live allowance limits what a fill can take.
 4. During a fill, the adapter repays the selected variable debt before withdrawing collateral from the Pool.
 5. The adapter resupplies unsold collateral to the Pool. If the supply cap is full or the refund is too small to mint a share, the borrower receives it in their wallet.
 
-### Test both versions with Watchtower
-
-Use the [SC-648 Watchtower branch](https://github.com/cowprotocol/watch-tower/tree/igor/sc-648-watchtower-repayment-pairs) and this checkout. Set `ETH_RPC_URL` to an Ethereum archive RPC. From the contracts directory run
-
-```sh
-export WATCHTOWER_DIR=/absolute/path/to/watch-tower
-(cd "$WATCHTOWER_DIR" && yarn install --frozen-lockfile && yarn build)
-git submodule update --init --recursive
-forge test
-node test/aave/watchtowerFork.cjs
-```
-
-The Node runner uses local prices and repeats the same fork at Ethereum block 26,500,000. It skips a pair with no allowance, verifies the signed BUY and settles it locally. Both cases check the loan premium, debt reduction, collateral debit, untouched balances and target health factor. No live order is sent. Set `AAVE_V3_BASE_FORK_RPC` separately to include the Base regression. Compare individual calls with `forge test --isolate --match-test '^test_gas_' -vvvv`.
+To test both versions locally, build the matching Watchtower checkout with `yarn build`. Set `WATCHTOWER_DIR` to that checkout and `ETH_RPC_URL` to an Ethereum archive endpoint. Run `node test/aave/watchtowerFork.cjs` here.
 
 ## Developers
 
