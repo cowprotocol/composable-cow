@@ -196,6 +196,24 @@ A fill leaves protection active. The borrower can edit or cancel between fills. 
    5. The pool collects 785.2355 USDC when the callback returns.
    6. The Protector checks its starting balances, the pool allowance, the remaining position debt, and the final health factor. Here, 0.643 WETH backs 715 USDC of debt at a health factor of about 1.604.
 
+### Run the Watchtower repayment test
+
+Use the Watchtower polling branch from [PR #245](https://github.com/cowprotocol/watch-tower/pull/245). Set `ETH_RPC_URL` to an Ethereum archive endpoint. From the contracts checkout, run
+
+```sh
+export WATCHTOWER_DIR=/absolute/path/to/watch-tower
+(cd "$WATCHTOWER_DIR" && yarn install --frozen-lockfile && yarn build)
+git submodule update --init --recursive
+forge test --match-contract AaveV4PositionProtectorForkTest
+AAVE_V4_FORK_RPC="$ETH_RPC_URL" node test/aave/watchtowerFork.cjs
+```
+
+The runner uses the oracle price at block 26,499,241 and a fixed fee of 0.00003 WETH to simulate Orderbook quotes. It checks the signature and settles each order on the fork. It never submits a live order.
+
+The three BUY orders should reach health factors of about 1.414, 1.731 and 1.731. The last one uses a SELL quote to estimate the cost. Each repayment leaves the borrower's wstETH shares and GHO debt unchanged.
+
+The runner also checks that lowering the withdrawal allowance or withdrawing 0.007 WETH stops the signed order from settling. After the withdrawal, Watchtower should report that the selected pair can't reach the 1.5 target.
+
 ## Developers
 
 ### Requirements

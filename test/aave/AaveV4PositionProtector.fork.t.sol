@@ -29,8 +29,7 @@ import {IConditionalOrder} from "../../src/interfaces/IConditionalOrder.sol";
 import {IWETH} from "../helpers/IWETH.sol";
 import {GPv2TradeEncoder} from "../vendored/GPv2TradeEncoder.sol";
 
-/// @dev Set ETH_RPC_URL to an Ethereum archive endpoint to run the fork suite.
-contract AaveV4PositionProtectorForkTest is Test {
+abstract contract AaveV4ForkFixture is Test {
     struct Fill {
         /// @notice Full BUY order returned by the registered handler.
         GPv2Order.Data order;
@@ -74,11 +73,9 @@ contract AaveV4PositionProtectorForkTest is Test {
         _;
     }
 
-    function setUp() public {
-        uint256 forkBlock = 26_500_000; // Freeze the prices, fees and permissions used below.
+    function _setUpFork(string memory rpc, uint256 forkBlock) internal {
         uint256 wethSupply = 0.0706 ether;
         uint256 usdcDebt = 92e6;
-        string memory rpc = vm.envOr("ETH_RPC_URL", string(""));
         if (bytes(rpc).length == 0) return;
         vm.createSelectFork(rpc, forkBlock);
         forkEnabled = true;
@@ -117,6 +114,74 @@ contract AaveV4PositionProtectorForkTest is Test {
 
         // Pre-fund Settlement with USDC for the largest fill in this suite.
         deal(address(USDC), address(SETTLEMENT), USDC.balanceOf(address(SETTLEMENT)) + usdcDebt);
+    }
+
+    function _setProtection(uint64 targetHF, uint16 maxOraclePriceDiscountBps) internal {
+        vm.prank(borrower);
+        protector.setProtection(SPOKE, WETH_ID, USDC_ID, TRIGGER_HF, targetHF, maxOraclePriceDiscountBps, 0);
+    }
+
+    function _settle(Fill memory fill, uint256 principal) internal {
+        IERC20[] memory tokens = new IERC20[](2);
+        tokens[0] = WETH;
+        tokens[1] = USDC;
+        uint256[] memory prices = new uint256[](2);
+        prices[0] = fill.order.buyAmount;
+        prices[1] = fill.spent;
+        GPv2Trade.Data[] memory trades = new GPv2Trade.Data[](1);
+        GPv2Order.Data memory order = fill.order;
+        trades[0] = GPv2Trade.Data({
+            sellTokenIndex: 0,
+            buyTokenIndex: 1,
+            receiver: order.receiver,
+            sellAmount: order.sellAmount,
+            buyAmount: order.buyAmount,
+            validTo: order.validTo,
+            appData: order.appData,
+            feeAmount: 0,
+            flags: GPv2TradeEncoder.encodeFlags(order, GPv2Signing.Scheme.Eip1271),
+            executedAmount: order.buyAmount,
+            signature: abi.encodePacked(address(protector), fill.signature)
+        });
+
+        GPv2Interaction.Data[][3] memory interactions;
+        bytes memory settlement = abi.encodeCall(GPv2Settlement.settle, (tokens, prices, trades, interactions));
+        Loan.Data[] memory loans = new Loan.Data[](1);
+        loans[0] = Loan.Data(principal, address(protector), address(LENDER), address(USDC));
+
+        vm.prank(SOLVER);
+        ROUTER.flashLoanAndSettle(loans, settlement);
+    }
+
+    function _orderFromQuote(bytes memory input) internal view returns (Fill memory fill) {
+        (fill.order, fill.signature) =
+            REGISTRY.getTradeableOrderWithSignature(address(protector), orderParams, input, new bytes32[](0));
+        fill.uid = new bytes(56);
+        GPv2Order.packOrderUidParams(
+            fill.uid, GPv2Order.hash(fill.order, SETTLEMENT.domainSeparator()), address(protector), fill.order.validTo
+        );
+    }
+}
+
+/// @dev Set ETH_RPC_URL to an Ethereum archive endpoint to run the fork suite.
+contract AaveV4PositionProtectorForkTest is AaveV4ForkFixture {
+    function setUp() public {
+        _setUpFork(vm.envOr("ETH_RPC_URL", string("")), 26_500_000);
+    }
+
+    function _settle(Fill memory fill) internal {
+        _settle(fill, PRINCIPAL);
+    }
+
+    function _previewFill(uint256 sellLimit) internal view returns (Fill memory fill) {
+        uint256 premium = PRINCIPAL * LENDER.FLASHLOAN_PREMIUM_TOTAL() / 10_000;
+        bytes memory input = abi.encode(
+            AavePositionProtectionHandler.Quote(
+                WETH, USDC, sellLimit, PRINCIPAL + premium, keccak256("fork quote"), uint32(block.timestamp + 5 minutes)
+            )
+        );
+        fill = _orderFromQuote(input);
+        fill.spent = WETH_SOLD;
     }
 
     function test_success_fillRepaysUsdcAndResuppliesUnsoldWeth() external onFork {
@@ -445,58 +510,5 @@ contract AaveV4PositionProtectorForkTest is Test {
         hub.updateSpokeConfig(reserve.assetId, address(SPOKE), config);
         vm.clearMockedCalls();
         assertEq(hub.getSpokeConfig(reserve.assetId, address(SPOKE)).addCap, 0);
-    }
-
-    function _setProtection(uint64 targetHF, uint16 maxOraclePriceDiscountBps) internal {
-        vm.prank(borrower);
-        protector.setProtection(SPOKE, WETH_ID, USDC_ID, TRIGGER_HF, targetHF, maxOraclePriceDiscountBps, 0);
-    }
-
-    function _settle(Fill memory fill) internal {
-        IERC20[] memory tokens = new IERC20[](2);
-        tokens[0] = WETH;
-        tokens[1] = USDC;
-        uint256[] memory prices = new uint256[](2);
-        prices[0] = fill.order.buyAmount;
-        prices[1] = fill.spent;
-        GPv2Trade.Data[] memory trades = new GPv2Trade.Data[](1);
-        GPv2Order.Data memory order = fill.order;
-        trades[0] = GPv2Trade.Data({
-            sellTokenIndex: 0,
-            buyTokenIndex: 1,
-            receiver: order.receiver,
-            sellAmount: order.sellAmount,
-            buyAmount: order.buyAmount,
-            validTo: order.validTo,
-            appData: order.appData,
-            feeAmount: 0,
-            flags: GPv2TradeEncoder.encodeFlags(order, GPv2Signing.Scheme.Eip1271),
-            executedAmount: order.buyAmount,
-            signature: abi.encodePacked(address(protector), fill.signature)
-        });
-
-        GPv2Interaction.Data[][3] memory interactions;
-        bytes memory settlement = abi.encodeCall(GPv2Settlement.settle, (tokens, prices, trades, interactions));
-        Loan.Data[] memory loans = new Loan.Data[](1);
-        loans[0] = Loan.Data(PRINCIPAL, address(protector), address(LENDER), address(USDC));
-
-        vm.prank(SOLVER);
-        ROUTER.flashLoanAndSettle(loans, settlement);
-    }
-
-    function _previewFill(uint256 sellLimit) internal view returns (Fill memory fill) {
-        uint256 premium = PRINCIPAL * LENDER.FLASHLOAN_PREMIUM_TOTAL() / 10_000;
-        bytes memory input = abi.encode(
-            AavePositionProtectionHandler.Quote(
-                WETH, USDC, sellLimit, PRINCIPAL + premium, keccak256("fork quote"), uint32(block.timestamp + 5 minutes)
-            )
-        );
-        (fill.order, fill.signature) =
-            REGISTRY.getTradeableOrderWithSignature(address(protector), orderParams, input, new bytes32[](0));
-        fill.uid = new bytes(56);
-        GPv2Order.packOrderUidParams(
-            fill.uid, GPv2Order.hash(fill.order, SETTLEMENT.domainSeparator()), address(protector), fill.order.validTo
-        );
-        fill.spent = WETH_SOLD;
     }
 }
