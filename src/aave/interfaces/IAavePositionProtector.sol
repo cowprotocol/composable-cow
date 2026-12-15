@@ -3,94 +3,157 @@ pragma solidity ^0.8.30;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
-/// @notice Protects one borrower's position by repaying debt with a collateral sale.
+/// @notice Sells collateral to repay one borrower's Aave debt.
+/// @author CoW Foundation
 interface IAavePositionProtector {
-    /// @notice Checks the sell limit against the registered cap and the position against its HF trigger. During settlement, verifies the authorized quote.
-    function isOrderEligible(uint256 sellLimit, bytes32 quoteHash) external view returns (bool);
-
-    /// @notice The borrower's selected market and the policy for selling collateral.
-    struct PositionProtectionConfig {
-        address market; // The V3 Pool or V4 Spoke holding the position.
-        IERC20 collateralToken;
-        uint64 triggerHF; // Start protection at or below this health factor, scaled by 1e18.
-        IERC20 debtToken;
-        uint64 targetHF; // Minimum health factor after repayment, scaled by 1e18.
-        uint16 maxOraclePriceDiscountBps; // Largest discount from the oracle price allowed on actual spend.
+    /// @notice CoW checks the loan's trade only during Settling.
+    enum LoanPhase {
+        /// @notice No loan is open.
+        Idle,
+        /// @notice Aave can call back once with the expected loan data.
+        InLoan,
+        /// @notice Settlement checks the signature during the router call.
+        Settling
     }
 
-    /// @notice The position, token prices, and loan terms Watch Tower needs to size a trade.
-    struct PositionQuoteData {
-        bool active; // This setup can still be used.
-        bool canQuote; // The position, permissions and market allow a quote at this block.
-        uint16 collateralFactorBps; // The factor Aave will apply to the collateral after withdrawal.
-        uint8 collateralDecimals;
-        uint8 debtDecimals;
-        address flashLender;
-        PositionProtectionConfig config;
-        uint128 flashLoanFeeBps;
-        uint256 allowance; // Lesser of the stored collateral cap and current withdrawal permission.
+    /// @notice Aave balances and config for a sale.
+    struct Position {
+        /// @notice Debt still owed, in debt token base units.
+        uint256 debt;
+        /// @notice Collateral factor in basis points after the withdrawal.
+        uint16 collateralFactorBps;
+        /// @notice Approved withdrawal amount in collateral base units.
+        uint256 allowance;
+        /// @notice Account health factor, with 1 written as 1e18.
+        uint256 healthFactor;
+        /// @notice Collateral the position can sell now, in base units. Zero means no quote is available.
         uint256 collateralBalance;
-        uint256 debtAmount;
-        uint256 collateralOraclePrice;
-        uint256 debtOraclePrice;
-        uint256 collateralDebitBuffer; // Extra collateral Aave may debit due to share rounding.
-        uint32 expiry; // Zero means the rule has no expiry.
+        /// @notice Extra collateral for rounding, in base units.
+        uint256 collateralDebitBuffer;
     }
 
-    /// @notice The registry and router must use the same settlement domain, with a configured vault relayer.
-    error InvalidDeployment();
-    /// @notice Only the borrower can enable or cancel protection.
-    error BorrowerOnly();
-    /// @notice The rule or its terms are invalid.
-    error InvalidRule();
-    /// @notice The order must expire in the future and within the rule's lifetime.
-    error InvalidOrderExpiry();
-    /// @notice The account must use the rule's supported collateral and debt reserves.
-    error UnsupportedPosition();
-    /// @notice The account is outside the interval between liquidation and the configured trigger.
-    error IneligibleHealthFactor(uint256 healthFactor);
-    /// @notice The borrower's live collateral allowance cannot cover the sale or collateral debit.
-    error InsufficientCollateralAllowance();
-    /// @notice The measured collateral debit exceeded the borrower's rule cap.
-    error CollateralCapExceeded();
-    /// @notice The router request, Aave callback, or settlement trade does not match the active loan.
-    error InvalidLoan();
-    /// @notice The Aave oracle returned a zero price for one of the two reserves.
-    error InvalidOraclePrice();
-    /// @notice The proceeds are below the rule's discounted oracle value for the measured collateral debit.
-    error PriceBelowOracleFloor(uint256 proceeds, uint256 minimum);
-    /// @notice The borrower's final health factor is below the target.
-    error TargetHealthFactorMissed(uint256 healthFactor);
-    /// @notice The borrower did not repay any of the intended variable debt.
-    error DebtNotReduced();
-    /// @notice The settlement or repayment moved an unexpected balance or left an allowance.
-    error UnexpectedTokenMovement();
+    /// @notice Market, tokens and sale limits the borrower chose.
+    struct PositionProtectionConfig {
+        /// @notice V3 Pool or V4 Spoke holding the borrower's position.
+        address market;
+        /// @notice Unix expiry time, or zero for no expiry.
+        uint32 expiry;
+        /// @notice Collateral token the borrower chose to sell.
+        IERC20 collateralToken;
+        /// @notice Trigger at or below this health factor, with 1 written as 1e18.
+        uint64 triggerHF;
+        /// @notice Token used to repay the debt.
+        IERC20 debtToken;
+        /// @notice Health factor required after repayment, with 1 written as 1e18.
+        uint64 targetHF;
+        /// @notice Largest allowed discount on collateral sold, in basis points below the oracle price.
+        uint16 maxOraclePriceDiscountBps;
+    }
 
-    /// @notice A CoW fill reduced the borrower's debt and satisfied the rule.
-    /// @param collateralSpent Measured collateral debit after resupply or a wallet refund, in collateral base units.
-    /// @param finalHF Health factor after Aave collected the loan repayment, scaled by 1e18.
+    /// @notice Inputs the Watchtower uses to size a trade.
+    struct PositionQuoteData {
+        /// @notice Health factor at or below the trigger, even if a sale is unavailable.
+        bool needsProtection;
+        /// @notice Current config, or an empty config for a missing or expired config.
+        PositionProtectionConfig config;
+        /// @notice Aave balances, health factor and amount approved for withdrawal.
+        Position position;
+        /// @notice Oracle value of one whole collateral token in the market's reference units.
+        uint256 collateralOraclePrice;
+        /// @notice Collateral token decimal places.
+        uint8 collateralDecimals;
+        /// @notice Oracle value of one whole debt token in those same units.
+        uint256 debtOraclePrice;
+        /// @notice Debt token decimal places.
+        uint8 debtDecimals;
+        /// @notice Aave pool lending the debt token for this trade.
+        address flashLender;
+        /// @notice Flash loan fee at the quoted block, in basis points.
+        uint128 flashLoanFeeBps;
+    }
+
+    /// @notice The borrower owes less and reached their target health factor.
+    /// @param collateralSpent Collateral taken minus what went back to the position or wallet, in base units.
+    /// @param finalHF Health factor after Aave collects repayment, with 1 written as 1e18.
     event ProtectionUsed(uint256 collateralSpent, uint256 finalHF);
 
-    /// @notice Cancels the borrower's position protection rule and removes its ComposableCoW order.
-    /// @dev Re-enabling can authorize an unfilled, unexpired order that meets the new settings.
+    /// @notice A required address was zero.
+    error InvalidDeployment();
+    /// @notice Only the borrower can register, change or cancel a config.
+    error BorrowerOnly();
+    /// @notice The config is missing, expired, locked or invalid.
+    error InvalidConfig();
+    /// @notice The order has expired or would stay open past the config's expiry.
+    error InvalidOrderExpiry();
+    /// @notice Unsupported token pair or too little collateral for the sale.
+    error UnsupportedPosition();
+    /// @notice The health factor is above the borrower's trigger.
+    error IneligibleHealthFactor(uint256 healthFactor);
+    /// @notice The borrower approved too little collateral for the sale or withdrawal.
+    error InsufficientCollateralAllowance();
+    /// @notice Request, callback or trade does not match the loan.
+    error InvalidLoan();
+    /// @notice The order buys too little debt token for the collateral spent at the allowed discount.
+    error PriceBelowOracleFloor(uint256 proceeds, uint256 minimum);
+    /// @notice Repayment left the health factor below target.
+    error TargetHealthFactorMissed(uint256 healthFactor);
+    /// @notice The fill failed to reduce the selected variable debt.
+    error DebtNotReduced();
+    /// @notice Unexpected balance or allowance during settlement or repayment.
+    error UnexpectedTokenMovement();
+
+    /// @notice Returns the borrower's saved config, even after expiry.
+    /// @return market V3 Pool or V4 Spoke, or zero if no config is registered.
+    /// @return expiry Unix time when the config ends, or zero for no expiry.
+    /// @return collateralToken Token the borrower chose to sell.
+    /// @return triggerHF Health factor at or below which protection can start, scaled by 1e18.
+    /// @return debtToken Token used to repay the debt.
+    /// @return targetHF Minimum health factor after repayment, scaled by 1e18.
+    /// @return maxOraclePriceDiscountBps Largest allowed discount from the oracle price, in basis points.
+    function config()
+        external
+        view
+        returns (
+            address market,
+            uint32 expiry,
+            IERC20 collateralToken,
+            uint64 triggerHF,
+            IERC20 debtToken,
+            uint64 targetHF,
+            uint16 maxOraclePriceDiscountBps
+        );
+
+    /// @notice Checks the token pair and trigger with one read of the position.
+    /// @return inputs Config and position, plus prices and loan terms when a sale is possible.
+    function quoteInputs() external view returns (PositionQuoteData memory inputs);
+
+    /// @notice Clears the config and its CoW order, even after expiry or cancellation.
+    /// @dev A new config can allow an old order that still qualifies and has time left.
     function cancel() external;
 
-    /// @notice Settles the CoW order after Aave sends the flash loan and sets aside the loan repayment.
-    /// @param asset Debt token Aave lent.
-    /// @param amount Amount Aave lent before fees.
-    /// @param premium Fee Aave charged for this loan.
-    /// @param initiator Account that requested the loan from Aave.
-    /// @param data Authenticated loan context including the original router callback.
-    /// @return accepted True when Aave can collect the loan and its fee.
-    function executeOperation(address asset, uint256 amount, uint256 premium, address initiator, bytes calldata data)
+    /// @notice Uses Aave's loan to pay down debt, settle the trade and approve repayment.
+    /// @param asset Debt token from Aave.
+    /// @param principal Amount borrowed before fees.
+    /// @param premium Fee for this loan.
+    /// @param initiator Protector that requested the loan.
+    /// @param data Original loan data, including the router's settlement call.
+    /// @return accepted True when Aave can collect principal and fee.
+    function executeOperation(address asset, uint256 principal, uint256 premium, address initiator, bytes calldata data)
         external
         returns (bool accepted);
 
-    /// @notice Starts the Aave flash loan for the trade the router is settling.
-    /// @param lender Aave pool that lends the debt token.
-    /// @param token Debt token to borrow.
-    /// @param amount Principal to repay on behalf of the borrower.
-    /// @param callbackData CoW settlement data forwarded by the flash-loan router.
+    /// @notice Opens the Aave loan for the trade the router wants to settle.
+    /// @param lender Aave pool lending the debt token.
+    /// @param token Debt token requested.
+    /// @param amount Amount borrowed to pay down the position debt.
+    /// @param callbackData Settlement call and remaining loans from the router.
     function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData)
         external;
+
+    /// @notice Checks whether the borrower has a current config.
+    /// @return True if the config is registered and has not expired.
+    function isProtectionActive() external view returns (bool);
+
+    /// @notice Reports whether the handler can build an order for this borrower.
+    function isProtectionNeeded() external view returns (bool);
 }
