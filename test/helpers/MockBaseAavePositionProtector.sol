@@ -29,8 +29,8 @@ contract MockBaseAavePositionProtector is BaseAavePositionProtector {
         address borrower
     ) BaseAavePositionProtector(handler, registry, settlement, lender, router, borrower) {}
 
-    function registerProtection(PositionProtectionConfig calldata newConfig) external onlyBorrower whenIdle {
-        _registerProtection(newConfig);
+    function setProtection(PositionProtectionConfig calldata newConfig) external onlyBorrower whenIdle {
+        _setProtection(newConfig);
     }
 
     function setWithdrawalRounding(uint256 amount) external {

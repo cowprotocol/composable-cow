@@ -85,7 +85,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
         vm.startPrank(BORROWER);
         token0.approve(address(protector), INITIAL_COLLATERAL);
-        protector.registerProtection(
+        protector.setProtection(
             IAavePositionProtector.PositionProtectionConfig({
                 market: address(this),
                 collateralToken: OZToken(address(token0)),
@@ -152,7 +152,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
         vm.prank(BORROWER);
         vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
-        protector.registerProtection(config);
+        protector.setProtection(config);
 
         assertEq(protector.quoteInputs().config.market, address(this));
     }
@@ -161,7 +161,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
 
         vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
-        protector.registerProtection(config);
+        protector.setProtection(config);
 
         vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
         protector.cancel();
@@ -173,7 +173,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
         vm.prank(BORROWER);
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
-        protector.registerProtection(config);
+        protector.setProtection(config);
     }
 
     function test_success_cancelDeactivatesConfigWithoutExpiry() external {
@@ -190,7 +190,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         config.expiry = uint32(block.timestamp + 1 seconds);
         bytes32 key = registry.hash(IConditionalOrder.ConditionalOrderParams(HANDLER, 0, ""));
         vm.prank(BORROWER);
-        protector.registerProtection(config);
+        protector.setProtection(config);
         assertTrue(protector.isProtectionActive());
         vm.warp(config.expiry);
 
@@ -457,7 +457,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     function checkRegistrationLocked(IAavePositionProtector.PositionProtectionConfig calldata config) external {
         vm.prank(BORROWER);
         vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
-        protector.registerProtection(config);
+        protector.setProtection(config);
 
         vm.prank(BORROWER);
         vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
@@ -578,7 +578,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
         config.expiry = uint32(block.timestamp + 1 hours);
         vm.prank(BORROWER);
-        protector.registerProtection(config);
+        protector.setProtection(config);
 
         address sell = address(config.collateralToken);
         address buy = address(config.debtToken);
@@ -655,7 +655,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
         config.triggerHF = TRIGGER_HF - 1;
         vm.prank(BORROWER);
-        protector.registerProtection(config);
+        protector.setProtection(config);
         protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
         vm.expectRevert(abi.encodeWithSelector(IAavePositionProtector.IneligibleHealthFactor.selector, TRIGGER_HF));
         _fill(trades, interactions, 16);

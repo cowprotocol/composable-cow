@@ -109,16 +109,18 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
         aWeth.approve(address(protector), sellLimit + 10);
         vm.stopPrank();
 
-        _registerProtection(TARGET_HF, DISCOUNT_BPS);
+        _setProtection(TARGET_HF, DISCOUNT_BPS);
 
         // Provide the USDC that a solver would bring to Settlement.
         deal(address(usdc), address(SETTLEMENT), usdc.balanceOf(address(SETTLEMENT)) + buyAmount);
     }
 
-    function _registerProtection(uint64 target, uint16 discount) internal {
+    function _setProtection(uint64 targetHF, uint16 maxOraclePriceDiscountBps) internal {
         vm.prank(borrower);
-        protector.registerProtection(
-            IAavePositionProtector.PositionProtectionConfig(address(pool), 0, weth, TRIGGER_HF, usdc, target, discount)
+        protector.setProtection(
+            IAavePositionProtector.PositionProtectionConfig(
+                address(pool), 0, weth, TRIGGER_HF, usdc, targetHF, maxOraclePriceDiscountBps
+            )
         );
     }
 
@@ -226,7 +228,7 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         config.triggerHF = 1.1 ether;
         config.targetHF = 1.4 ether;
         vm.prank(borrower);
-        protector.registerProtection(config);
+        protector.setProtection(config);
 
         // Lower the WETH price until the real Pool reports a liquidatable position.
         address oracle = pool.ADDRESSES_PROVIDER().getPriceOracle();
@@ -258,7 +260,7 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         config.expiry = uint32(block.timestamp + 1 days);
 
         vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
-        protector.registerProtection(config);
+        protector.setProtection(config);
 
         assertEq(protector.quoteInputs().config.expiry, 0);
     }
@@ -269,7 +271,7 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         vm.startPrank(borrower);
         usdc.approve(address(pool), repayment);
         pool.repay(address(usdc), repayment, VARIABLE, borrower);
-        protector.registerProtection(
+        protector.setProtection(
             IAavePositionProtector.PositionProtectionConfig(
                 address(pool), 0, weth, 4 ether, usdc, 4.1 ether, DISCOUNT_BPS
             )
@@ -318,7 +320,7 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
         config.expiry = fill.order.validTo - 1;
         vm.prank(borrower);
-        protector.registerProtection(config);
+        protector.setProtection(config);
 
         assertFalse(
             protector.isProtectionNeeded(
@@ -328,7 +330,7 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         vm.expectRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
         _settle(fill);
 
-        _registerProtection(TARGET_HF, DISCOUNT_BPS);
+        _setProtection(TARGET_HF, DISCOUNT_BPS);
         vm.warp(fill.order.validTo);
         vm.expectRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
         _settle(fill);
@@ -343,7 +345,7 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
 
         vm.prank(borrower);
         aWeth.approve(address(protector), sellLimit + 10);
-        _registerProtection(TARGET_HF, 0);
+        _setProtection(TARGET_HF, 0);
         fill.spent = sellLimit;
         vm.expectPartialRevert(IAavePositionProtector.PriceBelowOracleFloor.selector);
         _settle(fill);
@@ -427,7 +429,7 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
     }
 
     function test_revertWhen_TargetHealthFactorMissed_walletRefundLeavesTooLittleCollateral() external onFork {
-        _registerProtection(UNREACHABLE_TARGET_HF, DISCOUNT_BPS);
+        _setProtection(UNREACHABLE_TARGET_HF, DISCOUNT_BPS);
         _disableCollateralDeposits();
         uint256 balance = weth.balanceOf(borrower);
         uint256 debt = variableUsdc.balanceOf(borrower);
@@ -474,7 +476,7 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         assertEq(quote.position.collateralBalance, 0);
         assertFalse(quote.needsProtection);
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
-        _registerProtection(TARGET_HF, DISCOUNT_BPS);
+        _setProtection(TARGET_HF, DISCOUNT_BPS);
         vm.clearMockedCalls();
 
         vm.mockCall(address(provider), abi.encodeCall(IPoolAddressesProvider.getPool, ()), abi.encode(address(1)));
@@ -482,7 +484,7 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         assertEq(quote.position.collateralBalance, 0);
         assertFalse(quote.needsProtection);
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
-        _registerProtection(TARGET_HF, DISCOUNT_BPS);
+        _setProtection(TARGET_HF, DISCOUNT_BPS);
     }
 
     function test_revertWhen_UnsupportedPosition_eitherReserveIsUnlisted() external onFork {
@@ -491,12 +493,12 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         config.collateralToken = unlisted;
         vm.startPrank(borrower);
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
-        protector.registerProtection(config);
+        protector.setProtection(config);
 
         config.collateralToken = weth;
         config.debtToken = unlisted;
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
-        protector.registerProtection(config);
+        protector.setProtection(config);
         vm.stopPrank();
     }
 
