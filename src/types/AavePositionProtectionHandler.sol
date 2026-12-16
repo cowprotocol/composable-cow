@@ -42,9 +42,6 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
         override
         returns (GPv2Order.Data memory order)
     {
-        // Watchtower must supply an encoded quote.
-        if (offchainInput.length == 0) revert IConditionalOrder.PollTryNextBlock("repayment quote required");
-
         // Quote has six static ABI words.
         require(offchainInput.length == 6 * 32, InvalidOrderLength());
         Quote memory quote = abi.decode(offchainInput, (Quote));
