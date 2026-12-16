@@ -237,11 +237,18 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         vm.startPrank(borrower);
         vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
         protector.setProtection(config, pairs);
-        pairs[0] = IAavePositionProtector.TokenPair(weth, IERC20(0xdAC17F958D2ee523a2206206994597C13D831ec7));
+        IERC20 usdt = IERC20(0xdAC17F958D2ee523a2206206994597C13D831ec7);
+        pool.borrow(address(usdt), 1e6, VARIABLE, 0, borrower);
+        pairs[0] = IAavePositionProtector.TokenPair(weth, usdt);
         protector.setProtection(config, pairs);
         vm.stopPrank();
-        assertEq(address(protector.quoteInputs()[1].pair.debtToken), address(usdc));
+        IAavePositionProtector.PositionQuoteData[] memory quotes = protector.quoteInputs();
+        IERC20 variableUsdt = IERC20(pool.getReserveVariableDebtToken(address(usdt)));
+        assertGt(quotes[0].position.debt, 0);
+        assertEq(quotes[0].position.debt, variableUsdt.balanceOf(borrower));
+        assertEq(address(quotes[1].pair.debtToken), address(usdc));
         _settle(fill);
+        assertEq(variableUsdt.balanceOf(borrower), quotes[0].position.debt);
         vm.prank(borrower);
         protector.cancel();
         (, pairs) = protector.getConfig();
@@ -532,15 +539,17 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         uint256 selectedCollateral = uint256(2) << (2 * pool.getReserveData(address(weth)).id);
         uint256 selectedDebt = uint256(1) << (2 * pool.getReserveData(address(usdc)).id);
         // Add an extra reserve, or replace the selected reserve with a different one.
-        uint256[4] memory invalid = [
+        uint256[4] memory configurations = [
             user.data | extraCollateral,
             user.data | extraDebt,
             (user.data & ~selectedCollateral) | extraCollateral,
             (user.data & ~selectedDebt) | extraDebt
         ];
-        for (uint256 i; i < invalid.length; ++i) {
-            vm.mockCall(address(pool), abi.encodeCall(IPool.getUserConfiguration, (borrower)), abi.encode(invalid[i]));
-            assertEq(protector.quoteInputs()[0].position.collateralBalance, 0);
+        for (uint256 i; i < configurations.length; ++i) {
+            vm.mockCall(
+                address(pool), abi.encodeCall(IPool.getUserConfiguration, (borrower)), abi.encode(configurations[i])
+            );
+            assertEq(protector.quoteInputs()[0].position.collateralBalance > 0, i < 2);
         }
         vm.clearMockedCalls();
 
