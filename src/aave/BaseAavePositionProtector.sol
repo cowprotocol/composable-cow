@@ -13,6 +13,8 @@ import {ComposableCoW} from "../ComposableCoW.sol";
 import {ERC1271Forwarder} from "../ERC1271Forwarder.sol";
 import {IConditionalOrder} from "../interfaces/IConditionalOrder.sol";
 import {ConditionalOrdersUtilsLib} from "../types/ConditionalOrdersUtilsLib.sol";
+import {GPv2Order} from "cowprotocol/contracts/libraries/GPv2Order.sol";
+import {IERC20 as OrderToken} from "cowprotocol/contracts/interfaces/IERC20.sol";
 import {GPv2Trade} from "cowprotocol/contracts/libraries/GPv2Trade.sol";
 import {GPv2Signing} from "cowprotocol/contracts/mixins/GPv2Signing.sol";
 import {IAavePositionProtector} from "./interfaces/IAavePositionProtector.sol";
@@ -123,24 +125,23 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
             IneligibleHealthFactor(position.healthFactor)
         );
 
-        GPv2Trade.Data memory trade = _validateLoanOrder(currentConfig, callbackData);
+        (GPv2Trade.Data memory trade, bytes memory uid) = _validateLoanOrder(currentConfig, callbackData);
 
-        // The allowance must cover the most the order can sell.
-        require(trade.sellAmount <= position.allowance, InsufficientCollateralAllowance());
-
-        // The reserve must hold enough collateral for that sale.
-        require(trade.sellAmount <= position.collateralBalance, UnsupportedPosition());
-
-        activeSignatureHash = keccak256(trade.signature);
+        // Calculate the maximum collateral to sell for this fill's share of the buy amount.
+        uint256 sellLimit = Math.mulDiv(trade.sellAmount, trade.executedAmount, trade.buyAmount);
+        require(sellLimit != 0 && sellLimit <= position.allowance, InsufficientCollateralAllowance());
+        require(sellLimit <= position.collateralBalance, UnsupportedPosition());
 
         // Save the starting balances to check after repayment.
         uint256 collateralBefore = _balance(currentConfig.collateralToken, address(this));
         uint256 fundsBefore = _balance(currentConfig.debtToken, address(this));
 
-        // Save what Aave must send back.
-        bytes memory data = abi.encode(trade.sellAmount, trade.buyAmount, callbackData, fundsBefore);
+        // Bind Aave's callback and the upcoming Settlement signature to this trade.
+        bytes memory data = abi.encode(sellLimit, trade.executedAmount, callbackData, fundsBefore);
+        activeSignatureHash = keccak256(trade.signature);
         expectedCallbackHash = keccak256(abi.encode(amount, keccak256(data)));
 
+        uint256 filledBefore = SETTLEMENT.filledAmount(uid);
         // Aave calls executeOperation, which clears expectedCallbackHash before using the loan.
         activePhase = LoanPhase.InLoan;
         FLASH_LENDER.flashLoanSimple(address(this), token, amount, data, 0);
@@ -152,16 +153,25 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         require(
             _balance(currentConfig.collateralToken, address(this)) == collateralBefore
                 && _balance(currentConfig.debtToken, address(this)) == fundsBefore
-                && currentConfig.debtToken.allowance(address(this), lender) == 0,
+                && currentConfig.debtToken.allowance(address(this), address(FLASH_LENDER)) == 0,
             UnexpectedTokenMovement()
         );
 
-        // The selected debt must fall even if the health factor improves.
+        // Check the actual collateral debit and position after Aave collects its loan.
+        require(collateralSpent <= sellLimit, InsufficientCollateralAllowance());
         require(_debtBalance(currentConfig) < position.debt, DebtNotReduced());
-
-        // Check the target after Aave collects its loan.
         uint256 finalHF = _healthFactor(currentConfig.market);
-        require(finalHF >= currentConfig.targetHF, TargetHealthFactorMissed(finalHF));
+
+        // Settlement tracks the cumulative BUY. This loan must cover exactly one fill.
+        uint256 filled = SETTLEMENT.filledAmount(uid);
+        require(filled == filledBefore + trade.executedAmount, InvalidLoan());
+
+        // A full or final fill must reach the target. An intermediate fill must improve health.
+        if (filled == trade.buyAmount) {
+            require(finalHF >= currentConfig.targetHF, TargetHealthFactorMissed(finalHF));
+        } else {
+            require(finalHF > position.healthFactor, IneligibleHealthFactor(finalHF));
+        }
 
         emit ProtectionUsed(collateralSpent, finalHF);
         delete activePhase;
@@ -246,14 +256,23 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     }
 
     /// @inheritdoc IAavePositionProtector
-    function isProtectionNeeded() external view override returns (bool) {
-        // The position already passed. Settlement must still check the selected signature.
+    function isProtectionNeeded(address sellToken, address buyToken, uint32 validTo)
+        external
+        view
+        override
+        returns (bool)
+    {
+        // The position already passed the trigger check before the flash loan.
         if (activePhase == LoanPhase.Settling) return true;
+        if (activePhase != LoanPhase.Idle) return false;
 
         PositionProtectionConfig memory currentConfig = config;
 
-        // New orders need an active config and no loan in progress.
-        if (activePhase != LoanPhase.Idle || !_isProtectionActive(currentConfig.market, currentConfig.expiry)) {
+        if (sellToken != address(currentConfig.collateralToken) || buyToken != address(currentConfig.debtToken)) {
+            return false;
+        }
+        if (!_isProtectionActive(currentConfig.market, currentConfig.expiry)) return false;
+        if (validTo <= block.timestamp || (currentConfig.expiry != 0 && validTo > currentConfig.expiry)) {
             return false;
         }
 
@@ -323,14 +342,14 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     }
 
     /// @notice Finds our first ERC-1271 trade and checks its tokens and expiry.
-    /// @dev Our trades must use the chosen signature. Settlement rejects a second fill of the same full buy order.
     /// @param currentConfig Config used for this loan.
     /// @param callbackData Settlement call and remaining loans from the router.
     /// @return trade Trade with the signature and amounts for this loan.
+    /// @return uid Order UID used by Settlement to track fills.
     function _validateLoanOrder(PositionProtectionConfig memory currentConfig, bytes calldata callbackData)
         internal
         view
-        returns (GPv2Trade.Data memory trade)
+        returns (GPv2Trade.Data memory trade, bytes memory uid)
     {
         // The first 32 bytes give the loan count. The settlement call comes next, then the remaining loans.
         uint256 remainingLoans = uint256(bytes32(callbackData[:32]));
@@ -351,7 +370,10 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
             if (trade.signature.length <= 20 || address(bytes20(trade.signature)) != address(this)) continue;
 
             // Only ERC-1271 asks this protector to check the signature.
-            (,,,, GPv2Signing.Scheme scheme) = GPv2Trade.extractFlags(trade.flags);
+            GPv2Order.Data memory order;
+            GPv2Signing.Scheme scheme;
+            (order.kind, order.partiallyFillable, order.sellTokenBalance, order.buyTokenBalance, scheme) =
+                GPv2Trade.extractFlags(trade.flags);
             if (scheme != GPv2Signing.Scheme.Eip1271) continue;
 
             // Sell the config's collateral token and buy its debt token.
@@ -367,7 +389,23 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
                 InvalidOrderExpiry()
             );
 
-            return trade;
+            require(
+                order.partiallyFillable && order.kind == GPv2Order.KIND_BUY && trade.receiver == address(this)
+                    && trade.feeAmount == 0 && trade.executedAmount != 0 && trade.executedAmount <= trade.buyAmount,
+                InvalidLoan()
+            );
+            // Hash the signed totals. executedAmount belongs to this fill and is excluded from the digest.
+            order.sellToken = OrderToken(address(currentConfig.collateralToken));
+            order.buyToken = OrderToken(address(currentConfig.debtToken));
+            order.receiver = trade.receiver;
+            order.sellAmount = trade.sellAmount;
+            order.buyAmount = trade.buyAmount;
+            order.validTo = trade.validTo;
+            order.appData = trade.appData;
+            return (
+                trade,
+                abi.encodePacked(GPv2Order.hash(order, SETTLEMENT.domainSeparator()), address(this), trade.validTo)
+            );
         }
         revert InvalidLoan();
     }

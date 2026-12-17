@@ -322,6 +322,11 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         vm.prank(borrower);
         protector.setProtection(config);
 
+        assertFalse(
+            protector.isProtectionNeeded(
+                address(fill.order.sellToken), address(fill.order.buyToken), fill.order.validTo
+            )
+        );
         vm.expectRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
         _settle(fill);
 
@@ -371,9 +376,10 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
 
         vm.prank(borrower);
         aWeth.approve(address(protector), debit);
+        // A higher allowance cannot raise the signed order's collateral limit.
+        vm.expectRevert(IAavePositionProtector.InsufficientCollateralAllowance.selector);
         _settle(fill);
-        assertEq(supplied - aWeth.balanceOf(borrower), debit);
-        assertEq(aWeth.allowance(borrower, address(protector)), 0);
+        assertEq(aWeth.balanceOf(borrower), supplied);
     }
 
     function test_success_unsoldCollateralGoesToWalletWhenReserveCannotTakeIt() external onFork {
@@ -550,8 +556,12 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         vm.prank(pool.ADDRESSES_PROVIDER().getPoolConfigurator());
         pool.setConfiguration(address(usdc), reserve);
 
-        assertTrue(protector.isProtectionNeeded());
         Fill memory fill = _previewFill(sellLimit);
+        assertTrue(
+            protector.isProtectionNeeded(
+                address(fill.order.sellToken), address(fill.order.buyToken), fill.order.validTo
+            )
+        );
 
         vm.expectRevert(Errors.FlashloanDisabled.selector);
         _settle(fill);

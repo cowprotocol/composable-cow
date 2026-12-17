@@ -64,10 +64,25 @@ contract AavePositionProtectionHandlerTest is Test {
         );
     }
 
+    function test_revertWhen_quoteExpiresAtCurrentTimestamp() external {
+        AavePositionProtectionHandler.Quote memory quote = _defaultQuote();
+        quote.validTo = uint32(block.timestamp);
+        _assertInvalidQuoteTakesPrecedence(quote, AavePositionProtectionHandler.ExpiredQuote.selector);
+    }
+
     function test_revertWhen_PollTryNextBlock_protectorRejectsQuote() external {
-        _mockProtectorEligibility(false);
+        AavePositionProtectionHandler.Quote memory quote = _defaultQuote();
+        bytes memory input = abi.encode(quote);
+        vm.mockCall(
+            protector,
+            abi.encodeCall(
+                IAavePositionProtector.isProtectionNeeded,
+                (address(quote.sellToken), address(quote.buyToken), quote.validTo)
+            ),
+            abi.encode(false)
+        );
         vm.expectRevert(abi.encodeWithSelector(IConditionalOrder.PollTryNextBlock.selector, "position ineligible"));
-        handler.getTradeableOrder(protector, address(0), 0, "", abi.encode(_defaultQuote()));
+        handler.getTradeableOrder(protector, address(0), 0, "", input);
     }
 
     function testFuzz_buildsOrderFromQuote(AavePositionProtectionHandler.Quote memory quote) external {
@@ -77,8 +92,9 @@ contract AavePositionProtectionHandlerTest is Test {
         );
         vm.assume(quote.sellAmount != 0 && quote.buyAmount != 0);
 
+        vm.assume(quote.validTo > block.timestamp);
         bytes memory encodedQuote = abi.encode(quote);
-        vm.expectCall(protector, abi.encodeCall(IAavePositionProtector.isProtectionNeeded, ()));
+
         GPv2Order.Data memory order = handler.getTradeableOrder(protector, makeAddr("sender"), 0, "", encodedQuote);
 
         assertEq(address(order.sellToken), address(quote.sellToken));
@@ -90,7 +106,7 @@ contract AavePositionProtectionHandlerTest is Test {
         assertEq(order.appData, quote.appData);
         assertEq(order.feeAmount, 0);
         assertEq(order.kind, GPv2Order.KIND_BUY);
-        assertFalse(order.partiallyFillable);
+        assertTrue(order.partiallyFillable);
         assertEq(order.sellTokenBalance, GPv2Order.BALANCE_ERC20);
         assertEq(order.buyTokenBalance, GPv2Order.BALANCE_ERC20);
     }
@@ -106,7 +122,9 @@ contract AavePositionProtectionHandlerTest is Test {
 
     /// @notice Sets the Protector's response to eligibility checks.
     function _mockProtectorEligibility(bool eligible) internal {
-        vm.mockCall(protector, abi.encodeCall(IAavePositionProtector.isProtectionNeeded, ()), abi.encode(eligible));
+        vm.mockCall(
+            protector, abi.encodeWithSelector(IAavePositionProtector.isProtectionNeeded.selector), abi.encode(eligible)
+        );
     }
 
     /// @notice Returns a valid quote using the default tokens, amounts, app data, and expiry.
