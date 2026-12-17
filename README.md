@@ -168,6 +168,34 @@ Each Protector owns a standing CoW order for one borrower. The borrower can regi
 
 A fill leaves protection active. The borrower can edit or cancel between fills. An unexpired order can still fill after an edit or re-registration if it meets the current config. Cancellation removes the CoW authorization. The borrower can revoke the withdrawal allowance separately.
 
+## Aave V4 position protection
+
+1. The borrower enables Giver and Taker on the V4 Spoke.
+2. The borrower grants the Protector a withdrawal allowance through Taker. This can also happen after registration.
+3. The borrower registers the Spoke and the collateral and debt reserve IDs. For example, choose WETH collateral, USDC debt, a trigger of 1.20, a target of 1.60, and a 3% maximum oracle discount.
+4. The Watchtower sizes the sale using the whole account, including other reserves and available Hub liquidity at the quoted block. With 1 WETH supplied, 1,500 USDC owed, and an 80% collateral factor, a price drop from 2,500 to 2,230 USDC per WETH takes the health factor from 1.33 to 1.19.
+5. The router asks the Protector to start the loan.
+   1. The Protector checks the active config, trigger, lender, loan terms, and collateral available for the trade.
+   2. The Protector requests 785 USDC from the Aave V3 flash loan pool.
+   3. The pool transfers the USDC to the Protector.
+   4. The pool calls `executeOperation` on the Protector.
+      1. The Protector verifies the callback.
+      2. Giver repays 785 USDC of position debt, leaving 715 USDC.
+      3. Taker withdraws the order's sell limit of 0.357 WETH to the Protector.
+      4. The Protector approves the vault relayer for that amount.
+      5. The Protector calls the router back to settle the batch.
+         1. Settlement verifies the Protector's signature.
+         2. The vault relayer pulls the WETH sold.
+         3. The batch trades WETH for USDC.
+         4. Settlement pays the Protector 785.2355 USDC, including the example fee of 3 basis points.
+      6. The Protector clears any unused sell allowance.
+      7. The adapter resupplies unsold WETH, or refunds the borrower's wallet if the Hub deposit cap is full or the refund is too small for one share.
+      8. The Protector checks the oracle floor against collateral spent after refunds.
+      9. The Protector sends any surplus USDC to the borrower.
+      10. The Protector approves the pool to collect the principal and fee.
+   5. The pool collects 785.2355 USDC when the callback returns.
+   6. The Protector checks its starting balances, the pool allowance, the remaining position debt, and the final health factor. Here, 0.643 WETH backs 715 USDC of debt at a health factor of about 1.604.
+
 ## Developers
 
 ### Requirements
