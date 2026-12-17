@@ -148,6 +148,26 @@ A watchtower must simulate funding first, then query balance-based handlers. `Tr
 
 For a TWAP with `t0 == 0`, calling `createWithContext` again can change the start time and create new fundable digests.
 
+## Aave position protection
+
+Each Protector owns a standing CoW order for one borrower. The borrower can register before borrowing or granting a withdrawal allowance.
+
+1. The borrower registers the market, token pair, trigger and target health factors, maximum oracle price discount, and optional expiry.
+   1. The Protector registers the standing order with ComposableCoW.
+2. The Watchtower reads `quoteInputs()` to check the trigger and available collateral. Rescue is possible even below a health factor of 1.
+3. The Watchtower prices a full buy order for the flash loan principal and fee.
+4. The Watchtower asks ComposableCoW for the order.
+   1. The handler checks eligibility with the Protector.
+   2. ComposableCoW returns the buy order and its signature.
+5. The Watchtower submits the order with the flash loan details in its app data.
+6. A solver sends the batch to the CoW Flash Loan Router.
+   1. The Protector borrows the debt token from Aave to repay the borrower's position debt.
+   2. CoW sells approved collateral to cover the loan and fee.
+   3. Aave collects repayment.
+   4. The Protector checks that the selected debt fell and the final health factor reached the target. A failed check reverts the fill.
+
+A fill leaves protection active. The borrower can edit or cancel between fills. An unexpired order can still fill after an edit or re-registration if it meets the current config. Cancellation removes the CoW authorization. The borrower can revoke the withdrawal allowance separately.
+
 ## Developers
 
 ### Requirements
