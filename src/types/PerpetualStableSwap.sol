@@ -16,8 +16,9 @@ import {ConditionalOrdersUtilsLib as Utils} from "./ConditionalOrdersUtilsLib.so
 string constant NOT_FUNDED = "not funded";
 
 /**
- * @title A smart contract that is always willing to trade between tokenA and tokenB 1:1,
- * taking decimals into account (and adding specifiable spread)
+ * @title Perpetual Stable Swap
+ * @author mfw78
+ * @notice Swaps between two tokens at parity, adjusted for their decimals and a configurable spread.
  */
 contract PerpetualStableSwap is BaseConditionalOrder {
     /**

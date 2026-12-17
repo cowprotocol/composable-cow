@@ -21,7 +21,7 @@ string constant INVALID_SPAN = "invalid span";
 /**
  * @title Time-weighted Average Order Library
  * @author mfw78 <mfw78@rndlabs.xyz>
- * @dev Structs, errors, and functions for time-weighted average orders.
+ * @notice Builds an order for the current part of a time-weighted average order.
  */
 library TWAPOrder {
     using SafeCast for uint256;
@@ -44,24 +44,7 @@ library TWAPOrder {
     // --- functions
 
     /**
-     * @dev revert if the order is invalid
-     * @param self The TWAP order to validate
-     */
-    function validate(Data memory self) internal pure {
-        if (!(self.sellToken != self.buyToken)) revert IConditionalOrder.OrderNotValid(INVALID_SAME_TOKEN);
-        if (!(address(self.sellToken) != address(0) && address(self.buyToken) != address(0))) {
-            revert IConditionalOrder.OrderNotValid(INVALID_TOKEN);
-        }
-        if (!(self.partSellAmount > 0)) revert IConditionalOrder.OrderNotValid(INVALID_PART_SELL_AMOUNT);
-        if (!(self.minPartLimit > 0)) revert IConditionalOrder.OrderNotValid(INVALID_MIN_PART_LIMIT);
-        if (!(self.t0 < type(uint32).max)) revert IConditionalOrder.OrderNotValid(INVALID_START_TIME);
-        if (!(self.n > 1 && self.n <= type(uint32).max)) revert IConditionalOrder.OrderNotValid(INVALID_NUM_PARTS);
-        if (!(self.t > 0 && self.t <= 365 days)) revert IConditionalOrder.OrderNotValid(INVALID_FREQUENCY);
-        if (!(self.span <= self.t)) revert IConditionalOrder.OrderNotValid(INVALID_SPAN);
-    }
-
-    /**
-     * @dev Generate the `GPv2Order` for the current part of the TWAP order.
+     * @notice Generates the `GPv2Order` for the current part of the TWAP order.
      * @param self The TWAP order to generate the order for.
      * @return order The `GPv2Order` for the current part.
      */
@@ -87,5 +70,25 @@ library TWAPOrder {
             sellTokenBalance: GPv2Order.BALANCE_ERC20,
             buyTokenBalance: GPv2Order.BALANCE_ERC20
         });
+    }
+
+    /**
+     * @notice Reverts if the TWAP order parameters are invalid.
+     * @param self The TWAP order to validate
+     */
+    function validate(Data memory self) internal pure {
+        if (!(self.sellToken != self.buyToken)) revert IConditionalOrder.OrderNotValid(INVALID_SAME_TOKEN);
+        if (!(address(self.sellToken) != address(0) && address(self.buyToken) != address(0))) {
+            revert IConditionalOrder.OrderNotValid(INVALID_TOKEN);
+        }
+        if (!(self.partSellAmount > 0)) revert IConditionalOrder.OrderNotValid(INVALID_PART_SELL_AMOUNT);
+        if (!(self.minPartLimit > 0)) revert IConditionalOrder.OrderNotValid(INVALID_MIN_PART_LIMIT);
+        if (!(self.t0 < type(uint32).max)) revert IConditionalOrder.OrderNotValid(INVALID_START_TIME);
+        // Keep the original short-circuit checks to reproduce the deployed TWAP bytecode.
+        // solhint-disable gas-strict-inequalities
+        if (!(self.n > 1 && self.n <= type(uint32).max)) revert IConditionalOrder.OrderNotValid(INVALID_NUM_PARTS);
+        if (!(self.t > 0 && self.t <= 365 days)) revert IConditionalOrder.OrderNotValid(INVALID_FREQUENCY);
+        // solhint-enable gas-strict-inequalities
+        if (self.span > self.t) revert IConditionalOrder.OrderNotValid(INVALID_SPAN);
     }
 }

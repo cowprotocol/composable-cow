@@ -16,10 +16,13 @@ import {ComposableCowPoller, ICowShedFactory} from "../src/ComposableCowPoller.s
 
 import {CurrentBlockTimestampFactory} from "../src/value_factories/CurrentBlockTimestampFactory.sol";
 
-/// Deploy every contract, reusing the ones in `canonical/` unless `CANONICAL=false`.
+/// @title ComposableCoW stack deployment
+/// @author Anxo Rodriguez
+/// @notice Deploy every contract, reusing the ones in `canonical/` unless `CANONICAL=false`.
 /// Contracts already on the chain are skipped, so a partial run can be resumed by repeating it.
 /// See "Deploy newer contracts" in the readme.
 contract DeployAll is DeployScript {
+    /// @notice Deploy missing contracts with the configured salt and dependencies.
     function run() external {
         bytes32 salt = deploymentSalt();
 

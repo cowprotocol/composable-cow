@@ -21,13 +21,11 @@ string constant ORDER_EXPIRED = "order expired";
 /**
  * @title StopLoss conditional order
  * Requires providing two price oracles (e.g. chainlink) and a strike price. If the sellToken price falls below the strike price, the order will be triggered
+ * @author Felix Leupold
  * @notice Both oracles need to be denominated in the same quote currency (e.g. GNO/ETH and USD/ETH for GNO/USD stop loss orders)
  * @dev This order type has replay protection due to the `validTo` parameter, ensuring it will just execute one time
  */
 contract StopLoss is BaseConditionalOrder {
-    /// @dev Scaling factor for the strike price
-    int256 constant SCALING_FACTOR = 10 ** 18;
-
     /**
      * Defines the parameters of a StopLoss order
      * @param sellToken: the token to be sold
@@ -60,6 +58,10 @@ contract StopLoss is BaseConditionalOrder {
         uint256 maxTimeSinceLastOracleUpdate;
     }
 
+    /// @dev Scaling factor for the strike price
+    int256 internal constant SCALING_FACTOR = 10 ** 18;
+
+    /// @inheritdoc BaseConditionalOrder
     function getTradeableOrder(address, address, bytes32, bytes calldata staticInput, bytes calldata)
         public
         view
@@ -67,22 +69,16 @@ contract StopLoss is BaseConditionalOrder {
         returns (GPv2Order.Data memory order)
     {
         Data memory data = abi.decode(staticInput, (Data));
-        // scope variables to avoid stack too deep error
         {
-            /// @dev Guard against expired orders
-            if (data.validTo < block.timestamp) {
-                revert IConditionalOrder.OrderNotValid(ORDER_EXPIRED);
-            }
+            if (data.validTo < block.timestamp) revert IConditionalOrder.OrderNotValid(ORDER_EXPIRED);
 
             (, int256 basePrice,, uint256 sellUpdatedAt,) = data.sellTokenPriceOracle.latestRoundData();
             (, int256 quotePrice,, uint256 buyUpdatedAt,) = data.buyTokenPriceOracle.latestRoundData();
 
-            /// @dev Guard against invalid price data
-            if (!(basePrice > 0 && quotePrice > 0)) {
-                revert IConditionalOrder.OrderNotValid(ORACLE_INVALID_PRICE);
-            }
+            if (!(basePrice > 0 && quotePrice > 0)) revert IConditionalOrder.OrderNotValid(ORACLE_INVALID_PRICE);
 
-            /// @dev Guard against stale data at a user-specified interval. The maxTimeSinceLastOracleUpdate should at least exceed the both oracles' update intervals.
+            // These short-circuit checks preserve the deployed StopLoss bytecode.
+            // solhint-disable gas-strict-inequalities
             if (
                 !(
                     sellUpdatedAt >= block.timestamp - data.maxTimeSinceLastOracleUpdate
@@ -91,14 +87,14 @@ contract StopLoss is BaseConditionalOrder {
             ) {
                 revert IConditionalOrder.PollTryNextBlock(ORACLE_STALE_PRICE);
             }
+            // solhint-enable gas-strict-inequalities
 
             // Normalize the decimals for basePrice and quotePrice, scaling them to 18 decimals
             // Caution: Ensure that base and quote have the same numeraires (e.g. both are denominated in USD)
             basePrice = Utils.scalePrice(basePrice, data.sellTokenPriceOracle.decimals(), 18);
             quotePrice = Utils.scalePrice(quotePrice, data.buyTokenPriceOracle.decimals(), 18);
 
-            /// @dev Scale the strike price to 18 decimals.
-            if (!(basePrice * SCALING_FACTOR / quotePrice <= data.strike)) {
+            if (basePrice * SCALING_FACTOR / quotePrice > data.strike) {
                 revert IConditionalOrder.PollTryNextBlock(STRIKE_NOT_REACHED);
             }
         }

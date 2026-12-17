@@ -1,11 +1,6 @@
 name: test
 
-on: 
-  workflow_dispatch:
-  pull_request:
-  push:
-    paths-ignore:
-      - "**/*.md"
+on: pull_request
 
 env:
   FOUNDRY_PROFILE: ci
@@ -19,6 +14,11 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
+
+      - name: Lint Solidity
+        run: |
+          npm ci --prefix dev --ignore-scripts
+          npm --prefix dev run lint
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@82dee4ba654bd2146511f85f0d013af94670c4de # v1.4.0

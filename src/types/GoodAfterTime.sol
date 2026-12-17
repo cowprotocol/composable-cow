@@ -20,6 +20,7 @@ string constant PRICE_CHECKER_FAILED = "price checker failed";
 /**
  * @title Good After Time (GAT) Conditional Order - with Milkman price checkers
  * @author mfw78 <mfw78@rndlabs.xyz>
+ * @notice Makes an order tradeable after its start time if the balance and optional price check pass.
  * @dev Designed to be used with the CoW Protocol Conditional Order Framework.
  *      This order type allows for placing an order that is valid after a certain time
  *      and that has an optional minimum `sellAmount` determined by a price checker. The
@@ -33,6 +34,8 @@ contract GoodAfterTime is BaseConditionalOrder {
 
     // --- types
 
+    // Field order is part of the encoded static input.
+    // solhint-disable-next-line gas-struct-packing
     struct Data {
         IERC20 sellToken;
         IERC20 buyToken;
@@ -52,6 +55,7 @@ contract GoodAfterTime is BaseConditionalOrder {
         uint256 allowedSlippage; // in basis points
     }
 
+    /// @inheritdoc BaseConditionalOrder
     function getTradeableOrder(
         address owner,
         address,
@@ -63,12 +67,12 @@ contract GoodAfterTime is BaseConditionalOrder {
         Data memory data = abi.decode(staticInput, (Data));
 
         // Don't allow the order to be placed before it becomes valid.
-        if (!(block.timestamp >= data.startTime)) {
+        if (block.timestamp < data.startTime) {
             revert IConditionalOrder.PollTryAtEpoch(data.startTime, TOO_EARLY);
         }
 
         // Require that the sell token balance is above the minimum.
-        if (!(data.sellToken.balanceOf(owner) >= data.minSellBalance)) {
+        if (data.sellToken.balanceOf(owner) < data.minSellBalance) {
             revert IConditionalOrder.OrderNotValid(BALANCE_INSUFFICIENT);
         }
 
@@ -83,7 +87,7 @@ contract GoodAfterTime is BaseConditionalOrder {
             uint256 _expectedOut = p.checker.getExpectedOut(data.sellAmount, data.sellToken, data.buyToken, p.payload);
 
             // Don't allow the order to be placed if the buyAmount is less than the minimum out.
-            if (!(buyAmount >= (_expectedOut * (Utils.MAX_BPS - p.allowedSlippage)) / Utils.MAX_BPS)) {
+            if (buyAmount < (_expectedOut * (Utils.MAX_BPS - p.allowedSlippage)) / Utils.MAX_BPS) {
                 revert IConditionalOrder.PollTryNextBlock(PRICE_CHECKER_FAILED);
             }
         }

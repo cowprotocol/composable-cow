@@ -17,7 +17,9 @@ import {ConditionalOrdersUtilsLib as Utils} from "./ConditionalOrdersUtilsLib.so
 string constant BALANCE_INSUFFICIENT = "balance insufficient";
 
 /**
- * @title A smart contract that trades whenever its balance of a certain token exceeds a target threshold
+ * @title Trade Above Threshold
+ * @author mfw78
+ * @notice Sells the owner's entire token balance when it reaches the configured threshold.
  */
 contract TradeAboveThreshold is BaseConditionalOrder {
     struct Data {
@@ -45,7 +47,7 @@ contract TradeAboveThreshold is BaseConditionalOrder {
 
         uint256 balance = data.sellToken.balanceOf(owner);
         // Don't allow the order to be placed if the balance is less than the threshold.
-        if (!(balance >= data.threshold)) {
+        if (balance < data.threshold) {
             revert IConditionalOrder.PollTryNextBlock(BALANCE_INSUFFICIENT);
         }
         // ensures that orders queried shortly after one another result in the same hash (to avoid spamming the orderbook)

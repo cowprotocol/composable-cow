@@ -13,9 +13,9 @@ abstract contract Base is Test, SafeHelper, CoWProtocol {
     using TestAccountLib for TestAccount;
 
     // --- accounts
-    TestAccount alice;
-    TestAccount bob;
-    TestAccount carol;
+    TestAccount internal alice;
+    TestAccount internal bob;
+    TestAccount internal carol;
 
     Safe public safe1;
     Safe public safe2;

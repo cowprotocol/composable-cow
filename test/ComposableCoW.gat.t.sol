@@ -27,9 +27,9 @@ contract ComposableCoWGatTest is BaseComposableCoWTest {
     using ComposableCoWLib for IConditionalOrder.ConditionalOrderParams[];
     using SafeLib for Safe;
 
-    GoodAfterTime gat;
+    GoodAfterTime internal gat;
 
-    TestExpectedOutCalculator testOutCalculator;
+    TestExpectedOutCalculator internal testOutCalculator;
 
     function setUp() public virtual override(BaseComposableCoWTest) {
         super.setUp();
@@ -382,7 +382,7 @@ contract ComposableCoWGatTest is BaseComposableCoWTest {
 
 /// @dev A test implementation that returns what we tell it to..
 contract TestExpectedOutCalculator is IExpectedOutCalculator {
-    function getExpectedOut(uint256, IERC20, IERC20, bytes memory _data) external pure override returns (uint256) {
+    function getExpectedOut(uint256, IERC20, IERC20, bytes calldata _data) external pure override returns (uint256) {
         return abi.decode(_data, (uint256));
     }
 }

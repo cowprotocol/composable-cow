@@ -5,12 +5,13 @@ import {BaseSwapGuard} from "./BaseSwapGuard.sol";
 import {IConditionalOrder, GPv2Order} from "../interfaces/IConditionalOrder.sol";
 
 /**
- * @title A Swap Guard that only allows orders with a receiver of 0x0 (ie. self)
+ * @title Receiver lock
+ * @notice Allows orders only when the owner receives the proceeds.
  * @author mfw78 <mfw78@rndlabs.xyz>
  */
 contract ReceiverLock is BaseSwapGuard {
     /**
-     * Only allow orders with a receiver of 0x0 (ie. self)
+     * @notice Accepts the zero receiver, which sends proceeds to the order owner.
      * @param order The order being verified
      */
     function verify(

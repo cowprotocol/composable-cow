@@ -357,6 +357,7 @@ contract ComposableCoWTest is BaseComposableCoWTest {
             )
         );
 
+        // solhint-disable-next-line avoid-low-level-calls
         (bool success, bytes memory returnData) = address(composableCow).call(cd);
 
         // should revert as the mirror handler will always revert

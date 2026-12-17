@@ -1,0 +1,8 @@
+{
+  "rules": {
+    "no-console": "off",
+    "gas-small-strings": "off",
+    "gas-custom-errors": "off",
+    "reason-string": "off"
+  }
+}
