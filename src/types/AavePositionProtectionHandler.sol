@@ -9,7 +9,7 @@ import {IERC20} from "cowprotocol/contracts/interfaces/IERC20.sol";
 import {BaseConditionalOrder} from "../BaseConditionalOrder.sol";
 import {IConditionalOrder, IConditionalOrderGenerator} from "../interfaces/IConditionalOrder.sol";
 
-/// @notice Builds a full-fill buy order for the debt token needed to repay a flash loan.
+/// @notice Builds a partially fillable buy order for the debt token needed to repay a flash loan.
 /// @author CoW Foundation
 contract AavePositionProtectionHandler is BaseConditionalOrder {
     error InvalidOrderLength();
@@ -18,8 +18,9 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
     error IdenticalTokens();
     error ZeroSellAmount();
     error ZeroBuyAmount();
-    /// @notice The amounts, order metadata, and expiry supplied with a repayment quote.
+    error ExpiredQuote();
 
+    /// @notice The amounts, order metadata, and expiry supplied with a repayment quote.
     struct Quote {
         /// @notice Collateral token the Protector may sell.
         IERC20 sellToken;
@@ -27,7 +28,7 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
         IERC20 buyToken;
         /// @notice Maximum collateral the order may sell, including fees, in token base units.
         uint256 sellAmount;
-        /// @notice Debt token amount the order must buy in full, in token base units.
+        /// @notice Total debt token amount to buy, in token base units.
         uint256 buyAmount;
         /// @notice Hash of the app data document submitted to the Orderbook.
         bytes32 appData;
@@ -50,12 +51,16 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
         require(quote.sellToken != quote.buyToken, IdenticalTokens());
         require(quote.sellAmount != 0, ZeroSellAmount());
         require(quote.buyAmount != 0, ZeroBuyAmount());
+        require(quote.validTo > block.timestamp, ExpiredQuote());
 
-        // The Protector registered this order with ComposableCoW, so it is the order owner.
+        // Check the current position and whether this order can start or continue.
         require(
-            IAavePositionProtector(owner).isProtectionNeeded(),
+            IAavePositionProtector(owner).isProtectionNeeded(
+                address(quote.sellToken), address(quote.buyToken), quote.validTo
+            ),
             IConditionalOrder.PollTryNextBlock("position ineligible")
         );
+
         order = GPv2Order.Data({
             sellToken: quote.sellToken,
             buyToken: quote.buyToken,
@@ -66,7 +71,7 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
             appData: quote.appData,
             feeAmount: 0, // Watchtower includes the CoW fee in sellAmount.
             kind: GPv2Order.KIND_BUY,
-            partiallyFillable: false,
+            partiallyFillable: true,
             sellTokenBalance: GPv2Order.BALANCE_ERC20,
             buyTokenBalance: GPv2Order.BALANCE_ERC20
         });

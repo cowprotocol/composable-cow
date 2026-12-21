@@ -2,6 +2,7 @@
 pragma solidity ^0.8.30;
 
 import {IERC20 as OZToken} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {PercentageMath} from "aave-v3-origin/contracts/protocol/libraries/math/PercentageMath.sol";
 import {GPv2AllowListAuthentication} from "cowprotocol/contracts/GPv2AllowListAuthentication.sol";
 import {
     GPv2Settlement,
@@ -263,7 +264,9 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     }
 
     function test_revertWhen_InvalidLoan_buyAmountDoesNotCoverFee() external {
-        quotedTrades[0].buyAmount = FLASH_LOAN_REPAYMENT - 1;
+        // The callback can still charge more than the lender quoted.
+        vm.mockCall(address(this), abi.encodeCall(IAaveFlashLender.FLASHLOAN_PREMIUM_TOTAL, ()), abi.encode(0));
+        quotedTrades[0].executedAmount = FLASH_LOAN_REPAYMENT - 1;
         _expectFillRevert(IAavePositionProtector.InvalidLoan.selector);
     }
 
@@ -287,12 +290,15 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL);
     }
 
-    function test_success_fillReturnsSurplusAndPreservesExistingBalances() external {
+    function test_success_fullFillReachesTargetAndPreservesExistingBalances() external {
         uint256 prefundedCollateral = 7;
         uint256 prefundedDebtTokens = 9;
         deal(address(token0), address(protector), prefundedCollateral);
         deal(address(token1), address(protector), prefundedDebtTokens);
         GPv2Trade.Data[] memory trades = _singleTrade();
+
+        (GPv2Order.Data memory order,) = _quote(DEFAULT_APP_DATA);
+        bytes32 digest = GPv2Order.hash(order, settlement.domainSeparator());
 
         vm.expectEmit(address(protector));
         emit IAavePositionProtector.ProtectionUsed(COLLATERAL_SOLD, HEALTH_FACTOR_AFTER_REPAYMENT);
@@ -300,6 +306,10 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
         assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL - COLLATERAL_SOLD);
         assertEq(token1.balanceOf(BORROWER), BUY_AMOUNT - FLASH_LOAN_REPAYMENT);
+        assertEq(settlement.filledAmount(abi.encodePacked(digest, address(protector), ORDER_VALID_TO)), BUY_AMOUNT);
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
+        assertEq(inputs.position.debt, INITIAL_DEBT - PRINCIPAL);
+        assertGe(inputs.position.healthFactor, TARGET_HF);
         assertEq(token0.balanceOf(address(protector)), prefundedCollateral);
         assertEq(token1.balanceOf(address(protector)), prefundedDebtTokens);
         assertEq(token1.balanceOf(address(this)), PRINCIPAL + FLASH_LOAN_REPAYMENT);
@@ -469,7 +479,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
     // Aave transfers the principal before the callback and collects repayment afterwards.
     function flashLoanSimple(address receiver, address asset, uint256 amount, bytes calldata data, uint16) external {
-        uint256 premium = amount * FLASHLOAN_PREMIUM_TOTAL / ConditionalOrdersUtilsLib.MAX_BPS;
+        uint256 premium = PercentageMath.percentMulCeil(amount, FLASHLOAN_PREMIUM_TOTAL);
         require(IERC20(asset).transfer(receiver, amount));
         require(IAavePositionProtector(receiver).executeOperation(asset, amount, premium, msg.sender, data));
 
@@ -514,6 +524,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         trade.receiver = order.receiver;
         trade.sellAmount = order.sellAmount;
         trade.buyAmount = order.buyAmount;
+        trade.executedAmount = order.buyAmount;
         trade.validTo = order.validTo;
         trade.appData = order.appData;
         trade.flags = GPv2TradeEncoder.encodeFlags(order, GPv2Signing.Scheme.Eip1271);
@@ -548,15 +559,183 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     }
 
     function _fill(GPv2Trade.Data[] memory trades, GPv2Interaction.Data[][3] memory interactions) internal {
+        _fill(trades, interactions, PRINCIPAL);
+    }
+
+    function _fill(GPv2Trade.Data[] memory trades, GPv2Interaction.Data[][3] memory interactions, uint256 principal)
+        internal
+    {
         IERC20[] memory tokens = new IERC20[](2);
         (tokens[0], tokens[DEBT_TOKEN_INDEX]) = (token0, token1);
         uint256[] memory prices = new uint256[](2);
         (prices[0], prices[DEBT_TOKEN_INDEX]) = (COLLATERAL_CLEARING_PRICE, DEBT_CLEARING_PRICE);
         bytes memory batch = abi.encodeCall(GPv2Settlement.settle, (tokens, prices, trades, interactions));
         Loan.Data[] memory loans = new Loan.Data[](1);
-        loans[0] = Loan.Data(PRINCIPAL, address(protector), address(this), address(token1));
+        loans[0] = Loan.Data(principal, address(protector), address(this), address(token1));
 
         vm.prank(solver.addr);
         router.flashLoanAndSettle(loans, batch);
+    }
+
+    function test_isProtectionNeededChecksTokensAndExpiry() external {
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
+        config.expiry = uint32(block.timestamp + 1 hours);
+        vm.prank(BORROWER);
+        protector.setProtection(config);
+
+        address sell = address(config.collateralToken);
+        address buy = address(config.debtToken);
+        assertTrue(protector.isProtectionNeeded(sell, buy, config.expiry));
+        assertFalse(protector.isProtectionNeeded(address(this), buy, config.expiry));
+        assertFalse(protector.isProtectionNeeded(sell, address(this), config.expiry));
+        assertFalse(protector.isProtectionNeeded(sell, buy, uint32(block.timestamp)));
+        assertFalse(protector.isProtectionNeeded(sell, buy, config.expiry + 1));
+    }
+
+    function _expectFlashLoan(uint256 principal) internal {
+        // Match the first three arguments of the call to Aave, before the encoded settlement data.
+        vm.expectCall(
+            address(this),
+            abi.encodeWithSelector(
+                IAaveFlashLender.flashLoanSimple.selector, address(protector), address(token1), principal
+            )
+        );
+    }
+
+    function test_partialBuyKeepsSmallerSolverLoan() external {
+        // A BUY of 30 could repay 28 plus the premium, but the solver only requested 24.
+        quotedTrades[0].executedAmount = 30;
+        GPv2Interaction.Data[][3] memory interactions;
+        _expectFlashLoan(24);
+        _fill(quotedTrades, interactions, 24);
+        assertEq(protector.quoteInputs().position.debt, INITIAL_DEBT - 24);
+    }
+
+    function test_partialBuyReducesSolverLoanWhenPremiumRoundsUp() external {
+        // The solver requests 29. The premium rounds up to 2, so a BUY of 30 can only repay 28.
+        quotedTrades[0].executedAmount = 30;
+        GPv2Interaction.Data[][3] memory interactions;
+        _expectFlashLoan(28);
+        _fill(quotedTrades, interactions, 29);
+        assertEq(protector.quoteInputs().position.debt, INITIAL_DEBT - 28);
+    }
+
+    function test_revertWhen_InvalidLoan_partialBuyCannotCoverOneUnitPlusPremium() external {
+        // Even a principal of one costs two units once the premium rounds up.
+        quotedTrades[0].executedAmount = 1;
+        _expectFillRevert(IAavePositionProtector.InvalidLoan.selector);
+    }
+
+    function test_partialBuyReusesFullLoanHint() external {
+        // Buying 50 covers 47 principal and a 5% premium rounded up to 3.
+        uint256 fullPrincipal = 47;
+        GPv2Interaction.Data[][3] memory interactions;
+        deal(address(token1), address(this), fullPrincipal);
+        protector.setDebt(fullPrincipal);
+        protector.setHealthFactors(1.04 ether, TRIGGER_HF);
+
+        quotedTrades[0].executedAmount = 29;
+        _expectFlashLoan(27);
+        _fill(quotedTrades, interactions, fullPrincipal);
+        assertEq(protector.quoteInputs().position.debt, 20);
+
+        // The same hint now exceeds the remaining debt. This fill covers 20 plus 1.
+        protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
+        quotedTrades[0].executedAmount = 21;
+        _expectFlashLoan(20);
+        _fill(quotedTrades, interactions, fullPrincipal);
+        assertEq(protector.quoteInputs().position.debt, 0);
+        assertEq(token1.balanceOf(BORROWER), 0);
+    }
+
+    function test_partialBuyWaitsForTriggerAndRequiresTargetOnLastFill() external {
+        (GPv2Order.Data memory order,) = _quote(DEFAULT_APP_DATA);
+        (GPv2Trade.Data[] memory trades, bytes memory uid) = _firstPartialFill(HF_ABOVE_TRIGGER);
+        GPv2Interaction.Data[][3] memory interactions;
+        assertEq(settlement.filledAmount(uid), 30);
+        assertFalse(protector.isProtectionNeeded(address(order.sellToken), address(order.buyToken), order.validTo));
+        trades[0].executedAmount = 20;
+        vm.expectRevert(
+            abi.encodeWithSelector(IAavePositionProtector.IneligibleHealthFactor.selector, HF_ABOVE_TRIGGER)
+        );
+        _fill(trades, interactions, 16);
+
+        // Once the trigger is met again, the original BUY can finish only at the target.
+        protector.setHealthFactors(TRIGGER_HF, HF_ABOVE_TRIGGER);
+        assertTrue(protector.isProtectionNeeded(address(order.sellToken), address(order.buyToken), order.validTo));
+        vm.expectRevert(
+            abi.encodeWithSelector(IAavePositionProtector.TargetHealthFactorMissed.selector, HF_ABOVE_TRIGGER)
+        );
+        _fill(trades, interactions, 16);
+        assertEq(settlement.filledAmount(uid), 30);
+        assertEq(protector.quoteInputs().position.debt, INITIAL_DEBT - 24);
+        protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
+        // The 25-unit debit fits the remaining budget of 35 but exceeds this fill's limit of 20.
+        protector.setOraclePrices(1, 2, TOKEN_DECIMALS, TOKEN_DECIMALS);
+        protector.setWithdrawalRounding(15);
+        vm.expectRevert(IAavePositionProtector.InsufficientCollateralAllowance.selector);
+        _fill(trades, interactions, 16);
+        assertEq(settlement.filledAmount(uid), 30);
+        assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL - 15);
+        protector.setWithdrawalRounding(0);
+        _fill(trades, interactions, 16);
+        assertEq(settlement.filledAmount(uid), BUY_AMOUNT);
+        assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL - COLLATERAL_SOLD);
+    }
+
+    function test_partialBuyMustImproveHealth() external {
+        GPv2Trade.Data[] memory trades = quotedTrades;
+        trades[0].executedAmount = 20;
+        protector.setHealthFactors(TRIGGER_HF, TRIGGER_HF);
+        GPv2Interaction.Data[][3] memory interactions;
+        vm.expectRevert(abi.encodeWithSelector(IAavePositionProtector.IneligibleHealthFactor.selector, TRIGGER_HF));
+        _fill(trades, interactions, 16);
+    }
+
+    function test_expiredRemainderCannotFillEvenAtTrigger() external {
+        (GPv2Trade.Data[] memory trades,) = _firstPartialFill(HF_ABOVE_TRIGGER);
+        protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
+        vm.warp(ORDER_VALID_TO);
+        trades[0].executedAmount = 20;
+        GPv2Interaction.Data[][3] memory interactions;
+        vm.expectRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
+        _fill(trades, interactions, 16);
+    }
+
+    function test_remainderUsesCurrentConfigAfterCancellationAndRegistration() external {
+        (GPv2Trade.Data[] memory trades, bytes memory uid) = _firstPartialFill(TARGET_HF);
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
+        trades[0].executedAmount = 20;
+        GPv2Interaction.Data[][3] memory interactions;
+        vm.prank(BORROWER);
+        protector.cancel();
+        vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
+        _fill(trades, interactions, 16);
+
+        config.triggerHF = TRIGGER_HF - 1;
+        vm.prank(BORROWER);
+        protector.setProtection(config);
+        protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
+        vm.expectRevert(abi.encodeWithSelector(IAavePositionProtector.IneligibleHealthFactor.selector, TRIGGER_HF));
+        _fill(trades, interactions, 16);
+        assertEq(settlement.filledAmount(uid), 30);
+
+        protector.setHealthFactors(config.triggerHF, TARGET_HF);
+        _fill(trades, interactions, 16);
+        assertEq(settlement.filledAmount(uid), BUY_AMOUNT);
+    }
+
+    function _firstPartialFill(uint256 healthAfterFill)
+        internal
+        returns (GPv2Trade.Data[] memory trades, bytes memory uid)
+    {
+        protector.setHealthFactors(TRIGGER_HF, healthAfterFill);
+        (GPv2Order.Data memory order,) = _quote(DEFAULT_APP_DATA);
+        bytes32 digest = GPv2Order.hash(order, settlement.domainSeparator());
+        uid = abi.encodePacked(digest, address(protector), ORDER_VALID_TO);
+        trades = quotedTrades;
+        trades[0].executedAmount = 30;
+        GPv2Interaction.Data[][3] memory interactions;
+        _fill(trades, interactions, 24);
     }
 }
