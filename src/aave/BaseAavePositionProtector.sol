@@ -110,8 +110,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
         // Only the router may borrow this debt token from the configured lender.
         require(
-            msg.sender == address(FLASHLOAN_ROUTER) && lender == address(FLASH_LENDER) && activePhase == LoanPhase.Idle
-                && amount != 0,
+            msg.sender == address(FLASHLOAN_ROUTER) && lender == address(FLASH_LENDER) && activePhase == LoanPhase.Idle,
             InvalidLoan()
         );
 
@@ -119,8 +118,13 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         require(token == address(pair.debtToken), InvalidLoan());
         Position memory position = _position(config, pair);
 
-        // Borrow at most what the position owes in this reserve.
-        require(amount <= position.debt, InvalidLoan());
+        // The router can repeat the full loan hint. Leave room for the premium on this fill.
+        if (trade.executedAmount < trade.buyAmount) {
+            uint256 bps = ConditionalOrdersUtilsLib.MAX_BPS;
+            uint256 maxPrincipal = Math.mulDiv(trade.executedAmount, bps, bps + FLASH_LENDER.FLASHLOAN_PREMIUM_TOTAL());
+            amount = Math.min(amount, maxPrincipal);
+        }
+        require(amount != 0 && amount <= position.debt, InvalidLoan());
 
         // The borrower can still be protected below the liquidation threshold.
         require(

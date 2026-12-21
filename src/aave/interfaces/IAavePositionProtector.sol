@@ -147,7 +147,7 @@ interface IAavePositionProtector {
     /// @notice Opens the Aave loan for the trade the router wants to settle.
     /// @param lender Aave pool lending the debt token.
     /// @param token Debt token requested.
-    /// @param amount Amount borrowed to pay down the position debt.
+    /// @param amount Requested principal. A partial fill can reduce it to cover the loan and premium.
     /// @param callbackData Settlement call and remaining loans from the router.
     function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData)
         external;
