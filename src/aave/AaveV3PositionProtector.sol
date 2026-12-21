@@ -203,10 +203,9 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
                 || collateral.configuration.getPaused() || collateral.configuration.getFrozen()
         ) return p;
 
-        // The quote covers only the selected collateral and debt.
         DataTypes.UserConfigurationMap memory user = pool.getUserConfiguration(account);
-        if (!user.isUsingAsCollateralOne() || !user.isUsingAsCollateral(collateral.id)) return p;
-        if (!user.isBorrowingOne() || !user.isBorrowing(debtReserve.id)) return p;
+        if (!user.isUsingAsCollateral(collateral.id)) return p;
+        if (!user.isBorrowing(debtReserve.id)) return p;
 
         // E-mode can change the liquidation threshold used in the quote.
         if (pool.getUserEMode(account) != 0) return p;
