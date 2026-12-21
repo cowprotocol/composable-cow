@@ -110,22 +110,28 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         // Only the router may borrow this debt token from the configured lender.
         require(
             msg.sender == address(FLASHLOAN_ROUTER) && lender == address(FLASH_LENDER) && activePhase == LoanPhase.Idle
-                && token == address(currentConfig.debtToken) && amount != 0,
+                && token == address(currentConfig.debtToken),
             InvalidLoan()
         );
 
+        (GPv2Trade.Data memory trade, bytes memory uid) = _validateLoanOrder(currentConfig, callbackData);
         Position memory position = _position(currentConfig);
 
-        // Borrow at most what the position owes in this reserve.
-        require(amount <= position.debt, InvalidLoan());
+        // For a partial fill, size the flashloan according to the buy amount.
+        if (trade.executedAmount < trade.buyAmount) {
+            uint256 maxBps = ConditionalOrdersUtilsLib.MAX_BPS;
+            // Leave room for the flashloan premium in the partial fill amount.
+            uint256 maxPrincipal =
+                Math.mulDiv(trade.executedAmount, maxBps, maxBps + FLASH_LENDER.FLASHLOAN_PREMIUM_TOTAL());
+            amount = Math.min(amount, maxPrincipal);
+        }
+        require(amount != 0 && amount <= position.debt, InvalidLoan());
 
         // The borrower can still be protected below the liquidation threshold.
         require(
             _isInTriggerRange(position.healthFactor, currentConfig.triggerHF),
             IneligibleHealthFactor(position.healthFactor)
         );
-
-        (GPv2Trade.Data memory trade, bytes memory uid) = _validateLoanOrder(currentConfig, callbackData);
 
         // Calculate the maximum collateral to sell for this fill's share of the buy amount.
         uint256 sellLimit = Math.mulDiv(trade.sellAmount, trade.executedAmount, trade.buyAmount);
@@ -142,7 +148,6 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         expectedCallbackHash = keccak256(abi.encode(amount, keccak256(data)));
 
         uint256 filledBefore = SETTLEMENT.filledAmount(uid);
-        // Aave calls executeOperation, which clears expectedCallbackHash before using the loan.
         activePhase = LoanPhase.InLoan;
         FLASH_LENDER.flashLoanSimple(address(this), token, amount, data, 0);
 
