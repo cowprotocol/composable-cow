@@ -78,8 +78,7 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
             ReservePairV4 calldata pair = pairs_[i];
             IERC20 collateralToken = IERC20(_reserve(spoke, pair.collateralReserveId).underlying);
             IERC20 debtToken = IERC20(_reserve(spoke, pair.debtReserveId).underlying);
-            _approvePair(collateralToken, debtToken);
-            pairs.push(TokenPair(collateralToken, debtToken));
+            _approvePair(pairs, collateralToken, debtToken);
             reserves[collateralToken][debtToken] = pair;
         }
         _setProtection(PositionProtectionConfig(address(spoke), expiry, triggerHF, targetHF, maxOraclePriceDiscountBps));
@@ -95,7 +94,7 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
         return (config, ids);
     }
 
-    /// @notice Returns the quote inputs for each approved pair.
+    /// @notice Returns the quote inputs for each approved pair while protection is active.
     function quoteInputs() external view override returns (PositionQuoteData[] memory) {
         return _quoteInputs(pairs);
     }

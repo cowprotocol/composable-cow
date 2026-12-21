@@ -137,7 +137,7 @@ contract AaveV4PositionProtectorForkTest is Test {
         IAavePositionProtector.PositionQuoteData[] memory quotes = protector.quoteInputs();
         assertEq(quotes.length, 2);
         assertEq(quotes[0].position.collateralBalance, 0);
-        assertGt(quotes[1].debtOraclePrice, 0);
+        assertGt(quotes[1].position.collateralBalance, 0);
         vm.clearMockedCalls();
         _settle(fill);
         assertEq(SETTLEMENT.filledAmount(fill.uid), fill.order.buyAmount);
@@ -202,6 +202,9 @@ contract AaveV4PositionProtectorForkTest is Test {
         quote = protector.quoteInputs()[0];
         assertEq(address(quote.pair.collateralToken), SPOKE.getReserve(WSTETH_ID).underlying);
         assertEq(address(quote.pair.debtToken), SPOKE.getReserve(GHO_ID).underlying);
+        (, pairs) = protector.getConfig();
+        assertEq(pairs[0].collateralReserveId, WSTETH_ID);
+        assertEq(pairs[0].debtReserveId, GHO_ID);
     }
 
     function test_success_protectsPositionThatStartsBelowLiquidationThreshold() external onFork {

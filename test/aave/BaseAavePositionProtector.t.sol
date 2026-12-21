@@ -2,6 +2,7 @@
 pragma solidity ^0.8.30;
 
 import {IERC20 as OZToken} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {PercentageMath} from "aave-v3-origin/contracts/protocol/libraries/math/PercentageMath.sol";
 import {GPv2AllowListAuthentication} from "cowprotocol/contracts/GPv2AllowListAuthentication.sol";
 import {
     GPv2Settlement,
@@ -263,6 +264,8 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     }
 
     function test_revertWhen_InvalidLoan_buyAmountDoesNotCoverFee() external {
+        // The callback can still charge more than the lender quoted.
+        vm.mockCall(address(this), abi.encodeCall(IAaveFlashLender.FLASHLOAN_PREMIUM_TOTAL, ()), abi.encode(0));
         quotedTrades[0].executedAmount = FLASH_LOAN_REPAYMENT - 1;
         _expectFillRevert(IAavePositionProtector.InvalidLoan.selector);
     }
@@ -476,7 +479,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
     // Aave transfers the principal before the callback and collects repayment afterwards.
     function flashLoanSimple(address receiver, address asset, uint256 amount, bytes calldata data, uint16) external {
-        uint256 premium = amount * FLASHLOAN_PREMIUM_TOTAL / ConditionalOrdersUtilsLib.MAX_BPS;
+        uint256 premium = PercentageMath.percentMulCeil(amount, FLASHLOAN_PREMIUM_TOTAL);
         require(IERC20(asset).transfer(receiver, amount));
         require(IAavePositionProtector(receiver).executeOperation(asset, amount, premium, msg.sender, data));
 
@@ -587,6 +590,26 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         assertFalse(protector.isProtectionNeeded(sell, address(this), config.expiry));
         assertFalse(protector.isProtectionNeeded(sell, buy, uint32(block.timestamp)));
         assertFalse(protector.isProtectionNeeded(sell, buy, config.expiry + 1));
+    }
+
+    function test_partialBuyReusesFullLoanHint() external {
+        // Buying 50 covers 47 principal and a 5% premium rounded up to 3.
+        uint256 fullPrincipal = 47;
+        GPv2Interaction.Data[][3] memory interactions;
+        deal(address(token1), address(this), fullPrincipal);
+        protector.setDebt(fullPrincipal);
+        protector.setHealthFactors(1.04 ether, TRIGGER_HF);
+
+        quotedTrades[0].executedAmount = 29;
+        _fill(quotedTrades, interactions, fullPrincipal);
+        assertEq(protector.quoteInputs()[0].position.debt, 20);
+
+        // The same hint now exceeds the remaining debt. This fill covers 20 plus 1.
+        protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
+        quotedTrades[0].executedAmount = 21;
+        _fill(quotedTrades, interactions, fullPrincipal);
+        assertEq(protector.quoteInputs()[0].position.debt, 0);
+        assertEq(token1.balanceOf(BORROWER), 0);
     }
 
     function test_partialBuyWaitsForTriggerAndRequiresTargetOnLastFill() external {
