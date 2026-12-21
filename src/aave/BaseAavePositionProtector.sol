@@ -110,8 +110,7 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
 
         // Only the router may borrow this debt token from the configured lender.
         require(
-            msg.sender == address(FLASHLOAN_ROUTER) && lender == address(FLASH_LENDER) && activePhase == LoanPhase.Idle
-                && amount != 0,
+            msg.sender == address(FLASHLOAN_ROUTER) && lender == address(FLASH_LENDER) && activePhase == LoanPhase.Idle,
             InvalidLoan()
         );
 
@@ -119,8 +118,15 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         require(token == address(pair.debtToken), InvalidLoan());
         Position memory position = _position(config, pair);
 
-        // Borrow at most what the position owes in this reserve.
-        require(amount <= position.debt, InvalidLoan());
+        // For a partial fill, size the flashloan according to the buy amount.
+        if (trade.executedAmount < trade.buyAmount) {
+            uint256 maxBps = ConditionalOrdersUtilsLib.MAX_BPS;
+            // Leave room for the flashloan premium in the partial fill amount.
+            uint256 maxPrincipal =
+                Math.mulDiv(trade.executedAmount, maxBps, maxBps + FLASH_LENDER.FLASHLOAN_PREMIUM_TOTAL());
+            amount = Math.min(amount, maxPrincipal);
+        }
+        require(amount != 0 && amount <= position.debt, InvalidLoan());
 
         // The borrower can still be protected below the liquidation threshold.
         require(
@@ -142,7 +148,6 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         expectedCallbackHash = keccak256(abi.encode(amount, keccak256(data)));
 
         uint256 filledBefore = SETTLEMENT.filledAmount(uid);
-        // Aave calls executeOperation, which clears expectedCallbackHash before using the loan.
         activePhase = LoanPhase.InLoan;
         FLASH_LENDER.flashLoanSimple(address(this), token, amount, data, 0);
 
