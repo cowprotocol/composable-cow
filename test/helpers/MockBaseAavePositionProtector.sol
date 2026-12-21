@@ -36,8 +36,7 @@ contract MockBaseAavePositionProtector is BaseAavePositionProtector {
         whenIdle
     {
         _clearPairs(pairs);
-        _approvePair(pair.collateralToken, pair.debtToken);
-        pairs.push(pair);
+        _approvePair(pairs, pair.collateralToken, pair.debtToken);
         _setProtection(newConfig);
     }
 

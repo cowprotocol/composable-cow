@@ -68,8 +68,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
             IERC20 aToken = _aToken(pool, pair.collateralToken);
             IERC20 variableDebtToken = _variableDebtToken(pool, pair.debtToken);
             require(address(aToken) != address(0) && address(variableDebtToken) != address(0), UnsupportedPosition());
-            _approvePair(pair.collateralToken, pair.debtToken);
-            pairs.push(pair);
+            _approvePair(pairs, pair.collateralToken, pair.debtToken);
         }
         _setProtection(newConfig);
     }
@@ -79,7 +78,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         return (config, config.market == address(0) ? new TokenPair[](0) : pairs);
     }
 
-    /// @notice Returns the quote inputs for each approved pair.
+    /// @notice Returns the quote inputs for each approved pair while protection is active.
     function quoteInputs() external view override returns (PositionQuoteData[] memory) {
         return _quoteInputs(pairs);
     }

@@ -248,6 +248,7 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         assertEq(quotes[0].position.debt, variableUsdt.balanceOf(borrower));
         assertEq(address(quotes[1].pair.debtToken), address(usdc));
         _settle(fill);
+        assertApproxEqAbs(quotes[1].position.debt - variableUsdc.balanceOf(borrower), principal, 2);
         assertEq(variableUsdt.balanceOf(borrower), quotes[0].position.debt);
         vm.prank(borrower);
         protector.cancel();

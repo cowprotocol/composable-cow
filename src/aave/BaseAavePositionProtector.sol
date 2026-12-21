@@ -351,13 +351,14 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
     }
 
     /// @notice Approve one distinct token pair for the next registration.
-    function _approvePair(IERC20 collateral, IERC20 debt) internal {
+    function _approvePair(TokenPair[] storage pairs, IERC20 collateral, IERC20 debt) internal {
         require(
             address(collateral) != address(0) && address(debt) != address(0) && collateral != debt,
             UnsupportedPosition()
         );
         require(!approved[collateral][debt], InvalidConfig());
         approved[collateral][debt] = true;
+        pairs.push(TokenPair(collateral, debt));
     }
 
     /// @notice Finds our first ERC-1271 trade and checks its tokens and expiry.
