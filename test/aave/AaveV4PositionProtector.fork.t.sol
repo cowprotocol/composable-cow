@@ -7,6 +7,8 @@ import {IAaveFlashLender} from "../../src/vendored/IAaveFlashLender.sol";
 import {CoWSettlement} from "../../src/vendored/CoWSettlement.sol";
 import {IHub} from "aave-v4/src/hub/interfaces/IHub.sol";
 import {IPositionManagerBase} from "aave-v4/src/position-manager/interfaces/IPositionManagerBase.sol";
+import {IAaveOracle} from "aave-v4/src/spoke/interfaces/IAaveOracle.sol";
+import {IPriceFeed} from "aave-v4/src/spoke/interfaces/IPriceFeed.sol";
 import {IPriceOracle} from "aave-v4/src/spoke/interfaces/IPriceOracle.sol";
 import {ReserveFlagsMap} from "aave-v4/src/spoke/libraries/ReserveFlagsMap.sol";
 import {ISpoke, ReserveFlags} from "aave-v4/src/spoke/interfaces/ISpoke.sol";
@@ -131,14 +133,15 @@ contract AaveV4PositionProtectorForkTest is Test {
         pairs[1] = IAavePositionProtector.ReservePairV4(WETH_ID, USDC_ID);
         vm.prank(borrower);
         protector.setProtection(SPOKE, pairs, TRIGGER_HF, TARGET_HF, DISCOUNT_BPS, 0);
-        ISpoke.UserAccountData memory account = SPOKE.getUserAccountData(borrower);
-        vm.mockCall(address(SPOKE), abi.encodeCall(ISpoke.getUserAccountData, (borrower)), abi.encode(account));
-        vm.mockCall(SPOKE.ORACLE(), abi.encodeCall(IPriceOracle.getReservePrice, (GHO_ID)), abi.encode(0));
+        address feed = IAaveOracle(SPOKE.ORACLE()).getReserveSource(GHO_ID);
+        vm.mockCall(feed, abi.encodeCall(IPriceFeed.latestAnswer, ()), abi.encode(int256(0)));
+        vm.expectRevert(abi.encodeWithSelector(IAaveOracle.InvalidPrice.selector, GHO_ID));
+        protector.quoteInputs();
+        vm.clearMockedCalls();
         IAavePositionProtector.PositionQuoteData[] memory quotes = protector.quoteInputs();
         assertEq(quotes.length, 2);
-        assertEq(quotes[0].position.collateralBalance, 0);
+        assertGt(quotes[0].debtOraclePrice, 0);
         assertGt(quotes[1].position.collateralBalance, 0);
-        vm.clearMockedCalls();
         _settle(fill);
         assertEq(SETTLEMENT.filledAmount(fill.uid), fill.order.buyAmount);
     }
@@ -161,6 +164,15 @@ contract AaveV4PositionProtectorForkTest is Test {
         vm.stopPrank();
         (, pairs) = protector.getConfig();
         assertEq(pairs[0].debtReserveId, USDC_ID);
+    }
+
+    function test_partialBuyUsesTheSameLoanHintForBothFills() external onFork {
+        Fill memory fill = _previewFill(SELL_LIMIT);
+        uint256 first = fill.order.buyAmount / 100;
+        _settle(fill, first);
+        assertEq(SETTLEMENT.filledAmount(fill.uid), first);
+        _settle(fill, fill.order.buyAmount - first);
+        assertEq(SETTLEMENT.filledAmount(fill.uid), fill.order.buyAmount);
     }
 
     function test_success_fillRepaysUsdcAndResuppliesUnsoldWeth() external onFork {
@@ -513,6 +525,10 @@ contract AaveV4PositionProtectorForkTest is Test {
     }
 
     function _settle(Fill memory fill) internal {
+        _settle(fill, fill.order.buyAmount);
+    }
+
+    function _settle(Fill memory fill, uint256 executedAmount) internal {
         IERC20[] memory tokens = new IERC20[](2);
         tokens[0] = WETH;
         tokens[1] = USDC;
@@ -531,7 +547,7 @@ contract AaveV4PositionProtectorForkTest is Test {
             appData: order.appData,
             feeAmount: 0,
             flags: GPv2TradeEncoder.encodeFlags(order, GPv2Signing.Scheme.Eip1271),
-            executedAmount: order.buyAmount,
+            executedAmount: executedAmount,
             signature: abi.encodePacked(address(protector), fill.signature)
         });
 
