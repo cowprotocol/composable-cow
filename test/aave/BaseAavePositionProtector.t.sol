@@ -2,6 +2,7 @@
 pragma solidity ^0.8.30;
 
 import {IERC20 as OZToken} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {PercentageMath} from "aave-v3-origin/contracts/protocol/libraries/math/PercentageMath.sol";
 import {GPv2AllowListAuthentication} from "cowprotocol/contracts/GPv2AllowListAuthentication.sol";
 import {
     GPv2Settlement,
@@ -25,7 +26,8 @@ import {MockBaseAavePositionProtector} from "../helpers/MockBaseAavePositionProt
 import {GPv2TradeEncoder} from "../vendored/GPv2TradeEncoder.sol";
 
 contract BaseAavePositionProtectorTest is CoWProtocol {
-    uint128 public constant FLASHLOAN_PREMIUM_TOTAL = 500;
+    uint128 internal constant DEFAULT_PREMIUM_BPS = 500;
+    uint128 public FLASHLOAN_PREMIUM_TOTAL = DEFAULT_PREMIUM_BPS;
 
     uint256 internal constant INITIAL_COLLATERAL = 100;
     uint256 internal constant INITIAL_DEBT = 100;
@@ -40,7 +42,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
     uint256 internal constant PRINCIPAL = 40;
     uint256 internal constant FLASH_LOAN_REPAYMENT =
-        PRINCIPAL + PRINCIPAL * FLASHLOAN_PREMIUM_TOTAL / ConditionalOrdersUtilsLib.MAX_BPS;
+        PRINCIPAL + PRINCIPAL * DEFAULT_PREMIUM_BPS / ConditionalOrdersUtilsLib.MAX_BPS;
     uint256 internal constant SELL_LIMIT = 50;
     uint256 internal constant BUY_AMOUNT = 50;
     uint256 internal constant SETTLEMENT_LIQUIDITY = 2 * BUY_AMOUNT;
@@ -263,6 +265,8 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     }
 
     function test_revertWhen_InvalidLoan_buyAmountDoesNotCoverFee() external {
+        // The callback can still charge more than the lender quoted.
+        vm.mockCall(address(this), abi.encodeCall(IAaveFlashLender.FLASHLOAN_PREMIUM_TOTAL, ()), abi.encode(0));
         quotedTrades[0].executedAmount = FLASH_LOAN_REPAYMENT - 1;
         _expectFillRevert(IAavePositionProtector.InvalidLoan.selector);
     }
@@ -476,7 +480,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
     // Aave transfers the principal before the callback and collects repayment afterwards.
     function flashLoanSimple(address receiver, address asset, uint256 amount, bytes calldata data, uint16) external {
-        uint256 premium = amount * FLASHLOAN_PREMIUM_TOTAL / ConditionalOrdersUtilsLib.MAX_BPS;
+        uint256 premium = PercentageMath.percentMulCeil(amount, FLASHLOAN_PREMIUM_TOTAL);
         require(IERC20(asset).transfer(receiver, amount));
         require(IAavePositionProtector(receiver).executeOperation(asset, amount, premium, msg.sender, data));
 
@@ -587,6 +591,63 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         assertFalse(protector.isProtectionNeeded(sell, address(this), config.expiry));
         assertFalse(protector.isProtectionNeeded(sell, buy, uint32(block.timestamp)));
         assertFalse(protector.isProtectionNeeded(sell, buy, config.expiry + 1));
+    }
+
+    function _expectFlashLoan(uint256 principal) internal {
+        // Match the first three arguments of the call to Aave, before the encoded settlement data.
+        vm.expectCall(
+            address(this),
+            abi.encodeWithSelector(
+                IAaveFlashLender.flashLoanSimple.selector, address(protector), address(token1), principal
+            )
+        );
+    }
+
+    function test_partialBuyKeepsSmallerSolverLoan() external {
+        // A BUY of 30 could repay 28 plus the premium, but the solver only requested 24.
+        quotedTrades[0].executedAmount = 30;
+        GPv2Interaction.Data[][3] memory interactions;
+        _expectFlashLoan(24);
+        _fill(quotedTrades, interactions, 24);
+        assertEq(protector.quoteInputs()[0].position.debt, INITIAL_DEBT - 24);
+    }
+
+    function test_partialBuyReducesSolverLoanWhenPremiumRoundsUp() external {
+        // The solver requests 29. The premium rounds up to 2, so a BUY of 30 can only repay 28.
+        quotedTrades[0].executedAmount = 30;
+        GPv2Interaction.Data[][3] memory interactions;
+        _expectFlashLoan(28);
+        _fill(quotedTrades, interactions, 29);
+        assertEq(protector.quoteInputs()[0].position.debt, INITIAL_DEBT - 28);
+    }
+
+    function test_revertWhen_InvalidLoan_partialBuyCannotCoverOneUnitPlusPremium() external {
+        // Even a principal of one costs two units once the premium rounds up.
+        quotedTrades[0].executedAmount = 1;
+        _expectFillRevert(IAavePositionProtector.InvalidLoan.selector);
+    }
+
+    function testFuzz_partialBuyReusesFullLoanHint(bool premiumIncreases) external {
+        // Buying 50 covers 47 principal and a 5% premium rounded up to 3.
+        uint256 fullPrincipal = 47;
+        GPv2Interaction.Data[][3] memory interactions;
+        deal(address(token1), address(this), fullPrincipal);
+        protector.setDebt(fullPrincipal);
+        protector.setHealthFactors(1.04 ether, TRIGGER_HF);
+
+        quotedTrades[0].executedAmount = 29;
+        _expectFlashLoan(27);
+        _fill(quotedTrades, interactions, fullPrincipal);
+        assertEq(protector.quoteInputs()[0].position.debt, 20);
+
+        // The same hint now exceeds the remaining debt. A higher premium leaves one less unit for principal.
+        if (premiumIncreases) FLASHLOAN_PREMIUM_TOTAL = 625;
+        protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
+        quotedTrades[0].executedAmount = 21;
+        _expectFlashLoan(premiumIncreases ? 19 : 20);
+        _fill(quotedTrades, interactions, fullPrincipal);
+        assertEq(protector.quoteInputs()[0].position.debt, premiumIncreases ? 1 : 0);
+        assertEq(token1.balanceOf(BORROWER), 0);
     }
 
     function test_partialBuyWaitsForTriggerAndRequiresTargetOnLastFill() external {

@@ -150,7 +150,7 @@ For a TWAP with `t0 == 0`, calling `createWithContext` again can change the star
 
 ## Aave position protection
 
-Each Protector owns a standing CoW order for one borrower. The borrower can register before borrowing or granting a withdrawal allowance.
+Each Protector owns a standing CoW order for one borrower. The borrower can register before borrowing or granting a withdrawal allowance. Ask the Watchtower operator to allowlist the Protector before calling `setProtection`. If you already registered it, call `setProtection` again after enrollment so Watchtower sees the event.
 
 1. The borrower registers the market, approved pairs, trigger and target health factors, maximum oracle price discount, and optional expiry.
    1. The Protector registers the standing order with ComposableCoW.
@@ -175,7 +175,7 @@ A fill leaves protection active. The borrower can edit or cancel between fills. 
 1. The borrower enables Giver and Taker on the V4 Spoke.
 2. The borrower grants the Protector a withdrawal allowance through Taker. This can also happen after registration.
 3. The borrower registers the Spoke and pairs of collateral and debt reserve IDs. Each pair must have a distinct combination of underlying tokens. For example, choose WETH collateral, USDC debt, a trigger of 1.20, a target of 1.60, and a 3% maximum oracle discount.
-4. The Watchtower sizes the sale using the whole account, including other reserves and available Hub liquidity at the quoted block. With 1 WETH supplied, 1,500 USDC owed, and an 80% collateral factor, a price drop from 2,500 to 2,230 USDC per WETH takes the health factor from 1.33 to 1.19.
+4. The Watchtower sizes the sale using the whole account, including other reserves and available Hub liquidity at the quoted block. If an active reserve has no valid oracle price, the Spoke cannot calculate account health and all pairs must wait for that feed to recover. With 1 WETH supplied, 1,500 USDC owed, and an 80% collateral factor, a price drop from 2,500 to 2,230 USDC per WETH takes the health factor from 1.33 to 1.19.
 5. The router asks the Protector to start the loan.
    1. The Protector checks the active config, trigger, lender, loan terms, and collateral available for the trade.
    2. The Protector requests 785 USDC from the Aave V3 flash loan pool.
@@ -191,7 +191,7 @@ A fill leaves protection active. The borrower can edit or cancel between fills. 
          3. The batch trades WETH for USDC.
          4. Settlement pays the Protector 785.2355 USDC, including the example fee of 3 basis points.
       6. The Protector clears any unused sell allowance.
-      7. The adapter resupplies unsold WETH, or refunds the borrower's wallet if the Hub deposit cap is full or the refund is too small for one share.
+      7. The adapter resupplies unsold WETH, or refunds the borrower's wallet if the Hub deposit cap is full or the refund is too small for one share. Resupplying collateral does not refresh the risk premium on remaining debt. The premium can stay higher until the next refresh.
       8. The Protector checks the oracle floor against collateral spent after refunds.
       9. The Protector sends any surplus USDC to the borrower.
       10. The Protector approves the pool to collect the principal and fee.

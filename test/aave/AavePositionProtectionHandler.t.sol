@@ -23,13 +23,13 @@ contract AavePositionProtectionHandlerTest is Test {
         _mockProtectorEligibility(true);
     }
 
-    function test_revertWhen_PollTryNextBlock_quoteIsMissing() external {
-        vm.expectRevert(abi.encodeWithSelector(IConditionalOrder.PollTryNextBlock.selector, "repayment quote required"));
+    function test_revertWhen_quoteIsEmpty() external {
+        vm.expectRevert(AavePositionProtectionHandler.InvalidOrderLength.selector);
         handler.getTradeableOrder(protector, address(0), 0, "", "");
     }
 
     function testFuzz_revertWhen_quoteHasWrongLength(bytes calldata input) external {
-        vm.assume(input.length != 0 && input.length != abi.encode(_defaultQuote()).length);
+        vm.assume(input.length != abi.encode(_defaultQuote()).length);
         vm.expectRevert(AavePositionProtectionHandler.InvalidOrderLength.selector);
         handler.getTradeableOrder(protector, address(0), 0, "", input);
     }

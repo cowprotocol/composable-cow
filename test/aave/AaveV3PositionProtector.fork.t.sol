@@ -131,6 +131,10 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
     }
 
     function _settle(Fill memory fill) internal {
+        _settle(fill, fill.order.buyAmount);
+    }
+
+    function _settle(Fill memory fill, uint256 executedAmount) internal {
         SettlementToken[] memory tokens = new SettlementToken[](2);
         tokens[0] = fill.order.sellToken;
         tokens[1] = fill.order.buyToken;
@@ -149,7 +153,7 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
             appData: order.appData,
             feeAmount: 0,
             flags: GPv2TradeEncoder.encodeFlags(order, GPv2Signing.Scheme.Eip1271),
-            executedAmount: order.buyAmount,
+            executedAmount: executedAmount,
             signature: abi.encodePacked(address(protector), fill.signature)
         });
 
@@ -180,6 +184,15 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
             fill.uid, GPv2Order.hash(fill.order, SETTLEMENT.domainSeparator()), address(protector), fill.order.validTo
         );
         fill.spent = spent;
+    }
+
+    function test_partialBuyUsesTheSameLoanHintForBothFills() external onFork {
+        Fill memory fill = _previewFill(sellLimit);
+        uint256 first = fill.order.buyAmount / 100;
+        _settle(fill, first);
+        assertEq(SETTLEMENT.filledAmount(fill.uid), first);
+        _settle(fill, fill.order.buyAmount - first);
+        assertEq(SETTLEMENT.filledAmount(fill.uid), fill.order.buyAmount);
     }
 
     function test_success_fillRepaysUsdcAndResuppliesUnsoldWeth() external onFork {
@@ -248,6 +261,7 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         assertEq(quotes[0].position.debt, variableUsdt.balanceOf(borrower));
         assertEq(address(quotes[1].pair.debtToken), address(usdc));
         _settle(fill);
+        assertApproxEqAbs(quotes[1].position.debt - variableUsdc.balanceOf(borrower), principal, 2);
         assertEq(variableUsdt.balanceOf(borrower), quotes[0].position.debt);
         vm.prank(borrower);
         protector.cancel();
