@@ -16,3 +16,6 @@
 	path = lib/safe
 	url = https://github.com/cowdao-grants/extensible-fallback-handler
 	branch = main
+[submodule "lib/aave-v4"]
+	path = lib/aave-v4
+	url = https://github.com/aave/aave-v4.git

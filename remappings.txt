@@ -6,3 +6,5 @@ forge-std/=lib/forge-std/src/
 murky/=lib/murky/src/
 openzeppelin-contracts/=lib/murky/lib/openzeppelin-contracts/
 safe/=lib/safe/contracts/
+aave-v4/=lib/aave-v4/
+lib/aave-v4/:src/=lib/aave-v4/src/
