@@ -150,7 +150,7 @@ For a TWAP with `t0 == 0`, calling `createWithContext` again can change the star
 
 ## Aave position protection
 
-Each Protector owns a standing CoW order for one borrower. The borrower can register before borrowing or granting a withdrawal allowance.
+Each Protector owns a standing CoW order for one borrower. The borrower can register before borrowing or granting a withdrawal allowance. Ask the Watchtower operator to allowlist the Protector before calling `setProtection`. If you already registered it, call `setProtection` again after enrollment so Watchtower sees the event.
 
 1. The borrower registers the market, token pair, trigger and target health factors, maximum oracle price discount, and optional expiry.
    1. The Protector registers the standing order with ComposableCoW.
@@ -195,6 +195,14 @@ A fill leaves protection active. The borrower can edit or cancel between fills. 
       10. The Protector approves the pool to collect the principal and fee.
    5. The pool collects 785.2355 USDC when the callback returns.
    6. The Protector checks its starting balances, the pool allowance, the remaining position debt, and the final health factor. Here, 0.643 WETH backs 715 USDC of debt at a health factor of about 1.604.
+
+## Aave V3 position protection
+
+1. The borrower calls `AaveV3PositionProtectorFactory.deploy(deps)` from their account.
+2. The borrower registers the V3 Core Pool and underlying token pair through `setProtection`. The adapter supports one enabled collateral reserve and one variable debt reserve with e-mode off.
+3. The borrower approves the Protector to spend their aToken, such as aWETH. The live allowance limits what a fill can take.
+4. During a fill, the adapter repays the selected variable debt before withdrawing collateral from the Pool.
+5. The adapter resupplies unsold collateral to the Pool. If the supply cap is full or the refund is too small to mint a share, the borrower receives it in their wallet.
 
 ## Developers
 
