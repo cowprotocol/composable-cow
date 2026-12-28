@@ -150,7 +150,7 @@ For a TWAP with `t0 == 0`, calling `createWithContext` again can change the star
 
 ## Aave position protection
 
-Each Protector owns a standing CoW order for one borrower. The borrower can register before borrowing or granting a withdrawal allowance.
+Each Protector owns a standing CoW order for one borrower. The borrower can register before borrowing or granting a withdrawal allowance. Ask the Watchtower operator to allowlist the Protector before calling `setProtection`. If you already registered it, call `setProtection` again after enrollment so Watchtower sees the event.
 
 1. The borrower registers the market, token pair, trigger and target health factors, maximum oracle price discount, and optional expiry.
    1. The Protector registers the standing order with ComposableCoW.
@@ -189,7 +189,7 @@ A fill leaves protection active. The borrower can edit or cancel between fills. 
          3. The batch trades WETH for USDC.
          4. Settlement pays the Protector 785.2355 USDC, including the example fee of 3 basis points.
       6. The Protector clears any unused sell allowance.
-      7. The adapter resupplies unsold WETH, or refunds the borrower's wallet if the Hub deposit cap is full or the refund is too small for one share.
+      7. The adapter resupplies unsold WETH, or refunds the borrower's wallet if the Hub deposit cap is full or the refund is too small for one share. Resupplying collateral does not refresh the risk premium on remaining debt. The premium can stay higher until the next refresh.
       8. The Protector checks the oracle floor against collateral spent after refunds.
       9. The Protector sends any surplus USDC to the borrower.
       10. The Protector approves the pool to collect the principal and fee.

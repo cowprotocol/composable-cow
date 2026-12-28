@@ -23,13 +23,13 @@ contract AavePositionProtectionHandlerTest is Test {
         _mockProtectorEligibility(true);
     }
 
-    function test_revertWhen_PollTryNextBlock_quoteIsMissing() external {
-        vm.expectRevert(abi.encodeWithSelector(IConditionalOrder.PollTryNextBlock.selector, "repayment quote required"));
+    function test_revertWhen_quoteIsEmpty() external {
+        vm.expectRevert(AavePositionProtectionHandler.InvalidOrderLength.selector);
         handler.getTradeableOrder(protector, address(0), 0, "", "");
     }
 
     function testFuzz_revertWhen_quoteHasWrongLength(bytes calldata input) external {
-        vm.assume(input.length != 0 && input.length != abi.encode(_defaultQuote()).length);
+        vm.assume(input.length != abi.encode(_defaultQuote()).length);
         vm.expectRevert(AavePositionProtectionHandler.InvalidOrderLength.selector);
         handler.getTradeableOrder(protector, address(0), 0, "", input);
     }
@@ -64,6 +64,12 @@ contract AavePositionProtectionHandlerTest is Test {
         );
     }
 
+    function test_revertWhen_quoteExpiresAtCurrentTimestamp() external {
+        AavePositionProtectionHandler.Quote memory quote = _defaultQuote();
+        quote.validTo = uint32(block.timestamp);
+        _assertInvalidQuoteTakesPrecedence(quote, AavePositionProtectionHandler.ExpiredQuote.selector);
+    }
+
     function test_revertWhen_PollTryNextBlock_protectorRejectsQuote() external {
         _mockProtectorEligibility(false);
         vm.expectRevert(abi.encodeWithSelector(IConditionalOrder.PollTryNextBlock.selector, "position ineligible"));
@@ -76,6 +82,7 @@ contract AavePositionProtectionHandlerTest is Test {
                 && quote.sellToken != quote.buyToken
         );
         vm.assume(quote.sellAmount != 0 && quote.buyAmount != 0);
+        vm.assume(quote.validTo > block.timestamp);
 
         bytes memory encodedQuote = abi.encode(quote);
         vm.expectCall(protector, abi.encodeCall(IAavePositionProtector.isProtectionNeeded, ()));
