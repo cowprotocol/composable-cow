@@ -189,7 +189,7 @@ A fill leaves protection active. The borrower can edit or cancel between fills. 
          3. The batch trades WETH for USDC.
          4. Settlement pays the Protector 785.2355 USDC, including the example fee of 3 basis points.
       6. The Protector clears any unused sell allowance.
-      7. The adapter resupplies unsold WETH, or refunds the borrower's wallet if the Hub deposit cap is full or the refund is too small for one share.
+      7. The adapter resupplies unsold WETH, or refunds the borrower's wallet if the Hub deposit cap is full or the refund is too small for one share. Resupplying collateral does not refresh the risk premium on remaining debt. The premium can stay higher until the next refresh.
       8. The Protector checks the oracle floor against collateral spent after refunds.
       9. The Protector sends any surplus USDC to the borrower.
       10. The Protector approves the pool to collect the principal and fee.

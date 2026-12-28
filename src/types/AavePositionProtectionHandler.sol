@@ -18,6 +18,8 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
     error IdenticalTokens();
     error ZeroSellAmount();
     error ZeroBuyAmount();
+    error ExpiredQuote();
+
     /// @notice The amounts, order metadata, and expiry supplied with a repayment quote.
 
     struct Quote {
@@ -42,9 +44,6 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
         override
         returns (GPv2Order.Data memory order)
     {
-        // Watchtower must supply an encoded quote.
-        if (offchainInput.length == 0) revert IConditionalOrder.PollTryNextBlock("repayment quote required");
-
         // Quote has six static ABI words.
         require(offchainInput.length == 6 * 32, InvalidOrderLength());
         Quote memory quote = abi.decode(offchainInput, (Quote));
@@ -53,6 +52,7 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
         require(quote.sellToken != quote.buyToken, IdenticalTokens());
         require(quote.sellAmount != 0, ZeroSellAmount());
         require(quote.buyAmount != 0, ZeroBuyAmount());
+        require(quote.validTo > block.timestamp, ExpiredQuote());
 
         // The Protector registered this order with ComposableCoW, so it is the order owner.
         require(
