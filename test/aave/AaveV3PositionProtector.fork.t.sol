@@ -125,6 +125,10 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
     }
 
     function _settle(Fill memory fill) internal {
+        _settle(fill, fill.order.buyAmount);
+    }
+
+    function _settle(Fill memory fill, uint256 executedAmount) internal {
         SettlementToken[] memory tokens = new SettlementToken[](2);
         tokens[0] = fill.order.sellToken;
         tokens[1] = fill.order.buyToken;
@@ -143,7 +147,7 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
             appData: order.appData,
             feeAmount: 0,
             flags: GPv2TradeEncoder.encodeFlags(order, GPv2Signing.Scheme.Eip1271),
-            executedAmount: order.buyAmount,
+            executedAmount: executedAmount,
             signature: abi.encodePacked(address(protector), fill.signature)
         });
 
@@ -174,6 +178,15 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
             fill.uid, GPv2Order.hash(fill.order, SETTLEMENT.domainSeparator()), address(protector), fill.order.validTo
         );
         fill.spent = spent;
+    }
+
+    function test_partialBuyUsesTheSameLoanHintForBothFills() external onFork {
+        Fill memory fill = _previewFill(sellLimit);
+        uint256 first = fill.order.buyAmount / 100;
+        _settle(fill, first);
+        assertEq(SETTLEMENT.filledAmount(fill.uid), first);
+        _settle(fill, fill.order.buyAmount - first);
+        assertEq(SETTLEMENT.filledAmount(fill.uid), fill.order.buyAmount);
     }
 
     function test_success_fillRepaysUsdcAndResuppliesUnsoldWeth() external onFork {
@@ -322,6 +335,11 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         vm.prank(borrower);
         protector.setProtection(config);
 
+        assertFalse(
+            protector.isProtectionNeeded(
+                address(fill.order.sellToken), address(fill.order.buyToken), fill.order.validTo
+            )
+        );
         vm.expectRevert(IAavePositionProtector.InvalidOrderExpiry.selector);
         _settle(fill);
 
@@ -371,9 +389,10 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
 
         vm.prank(borrower);
         aWeth.approve(address(protector), debit);
+        // A higher allowance cannot raise the signed order's collateral limit.
+        vm.expectRevert(IAavePositionProtector.InsufficientCollateralAllowance.selector);
         _settle(fill);
-        assertEq(supplied - aWeth.balanceOf(borrower), debit);
-        assertEq(aWeth.allowance(borrower, address(protector)), 0);
+        assertEq(aWeth.balanceOf(borrower), supplied);
     }
 
     function test_success_unsoldCollateralGoesToWalletWhenReserveCannotTakeIt() external onFork {
@@ -550,8 +569,12 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         vm.prank(pool.ADDRESSES_PROVIDER().getPoolConfigurator());
         pool.setConfiguration(address(usdc), reserve);
 
-        assertTrue(protector.isProtectionNeeded());
         Fill memory fill = _previewFill(sellLimit);
+        assertTrue(
+            protector.isProtectionNeeded(
+                address(fill.order.sellToken), address(fill.order.buyToken), fill.order.validTo
+            )
+        );
 
         vm.expectRevert(Errors.FlashloanDisabled.selector);
         _settle(fill);

@@ -44,7 +44,7 @@ interface IAavePositionProtector {
         uint64 triggerHF;
         /// @notice Token used to repay the debt.
         IERC20 debtToken;
-        /// @notice Health factor required after repayment, with 1 written as 1e18.
+        /// @notice Health factor the order must reach by its final fill, with 1 written as 1e18.
         uint64 targetHF;
         /// @notice Largest allowed discount on collateral sold, in basis points below the oracle price.
         uint16 maxOraclePriceDiscountBps;
@@ -72,7 +72,7 @@ interface IAavePositionProtector {
         uint128 flashLoanFeeBps;
     }
 
-    /// @notice The borrower owes less and reached their target health factor.
+    /// @notice A fill reduced the borrower's debt and improved their health factor.
     /// @param collateralSpent Collateral taken minus what went back to the position or wallet, in base units.
     /// @param finalHF Health factor after Aave collects repayment, with 1 written as 1e18.
     event ProtectionUsed(uint256 collateralSpent, uint256 finalHF);
@@ -87,7 +87,7 @@ interface IAavePositionProtector {
     error InvalidOrderExpiry();
     /// @notice Unsupported token pair or too little collateral for the sale.
     error UnsupportedPosition();
-    /// @notice The health factor is above the borrower's trigger.
+    /// @notice The position is above the trigger or a partial fill failed to improve health.
     error IneligibleHealthFactor(uint256 healthFactor);
     /// @notice The borrower approved too little collateral for the sale or withdrawal.
     error InsufficientCollateralAllowance();
@@ -95,7 +95,7 @@ interface IAavePositionProtector {
     error InvalidLoan();
     /// @notice The order buys too little debt token for the collateral spent at the allowed discount.
     error PriceBelowOracleFloor(uint256 proceeds, uint256 minimum);
-    /// @notice Repayment left the health factor below target.
+    /// @notice The final fill left the health factor below target.
     error TargetHealthFactorMissed(uint256 healthFactor);
     /// @notice The fill failed to reduce the selected variable debt.
     error DebtNotReduced();
@@ -106,9 +106,9 @@ interface IAavePositionProtector {
     /// @return market V3 Pool or V4 Spoke, or zero if no config is registered.
     /// @return expiry Unix time when the config ends, or zero for no expiry.
     /// @return collateralToken Token the borrower chose to sell.
-    /// @return triggerHF Health factor at or below which protection can start, scaled by 1e18.
+    /// @return triggerHF Health factor at or below which a fill can execute, scaled by 1e18.
     /// @return debtToken Token used to repay the debt.
-    /// @return targetHF Minimum health factor after repayment, scaled by 1e18.
+    /// @return targetHF Minimum health factor at the final fill, scaled by 1e18.
     /// @return maxOraclePriceDiscountBps Largest allowed discount from the oracle price, in basis points.
     function config()
         external
@@ -128,7 +128,7 @@ interface IAavePositionProtector {
     function quoteInputs() external view returns (PositionQuoteData memory inputs);
 
     /// @notice Clears the config and its CoW order, even after expiry or cancellation.
-    /// @dev A new config can allow an old order that still qualifies and has time left.
+    /// @dev A later config can make an unexpired order eligible again, including its unfilled remainder.
     function cancel() external;
 
     /// @notice Uses Aave's loan to pay down debt, settle the trade and approve repayment.
@@ -145,7 +145,7 @@ interface IAavePositionProtector {
     /// @notice Opens the Aave loan for the trade the router wants to settle.
     /// @param lender Aave pool lending the debt token.
     /// @param token Debt token requested.
-    /// @param amount Amount borrowed to pay down the position debt.
+    /// @param amount Requested flashloan amount before fees. For partial fills, we cap it based on the buy amount.
     /// @param callbackData Settlement call and remaining loans from the router.
     function flashLoanAndCallBack(address lender, address token, uint256 amount, bytes calldata callbackData)
         external;
@@ -155,5 +155,5 @@ interface IAavePositionProtector {
     function isProtectionActive() external view returns (bool);
 
     /// @notice Reports whether the handler can build an order for this borrower.
-    function isProtectionNeeded() external view returns (bool);
+    function isProtectionNeeded(address sellToken, address buyToken, uint32 validTo) external view returns (bool);
 }

@@ -16,6 +16,9 @@ bytecode_hash = "none"
 cbor_metadata = false
 optimizer = true
 optimizer_runs = 20000
+# The Aave factories embed Protector creation code. Keep those deployments within EIP-170.
+additional_compiler_profiles = [{ name = "aave", optimizer = true, optimizer_runs = 200 }]
+compilation_restrictions = [{ paths = "src/aave/BaseAavePositionProtector.sol", optimizer_runs = 200 }]
 
 # Opt-in: needs z3, and every build without it warns once per compilation unit.
 # Run with `FOUNDRY_PROFILE=smt forge build`.
