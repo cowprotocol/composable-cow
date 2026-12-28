@@ -18,6 +18,8 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
     error IdenticalTokens();
     error ZeroSellAmount();
     error ZeroBuyAmount();
+    error ExpiredQuote();
+
     /// @notice The amounts, order metadata, and expiry supplied with a repayment quote.
 
     struct Quote {
@@ -50,6 +52,7 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
         require(quote.sellToken != quote.buyToken, IdenticalTokens());
         require(quote.sellAmount != 0, ZeroSellAmount());
         require(quote.buyAmount != 0, ZeroBuyAmount());
+        require(quote.validTo > block.timestamp, ExpiredQuote());
 
         // The Protector registered this order with ComposableCoW, so it is the order owner.
         require(
