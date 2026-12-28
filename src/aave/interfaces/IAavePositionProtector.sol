@@ -125,7 +125,7 @@ interface IAavePositionProtector {
         view
         returns (address market, uint32 expiry, uint64 triggerHF, uint64 targetHF, uint16 maxOraclePriceDiscountBps);
 
-    /// @notice Checks all approved pairs in registration order.
+    /// @notice Checks all approved pairs in registration order. Returns an empty array after expiry or cancellation.
     /// @return inputs Config and position, plus prices and loan terms when a sale is possible.
     function quoteInputs() external view returns (PositionQuoteData[] memory inputs);
 

@@ -201,8 +201,8 @@ A fill leaves protection active. The borrower can edit or cancel between fills. 
 ## Aave V3 position protection
 
 1. The borrower calls `AaveV3PositionProtectorFactory.deploy(deps)` from their account.
-2. The borrower registers collateral and variable debt pairs through `setProtection` with e-mode off.
-3. The borrower approves the Protector to spend their aToken, such as aWETH. The live allowance limits what a fill can take.
+2. The borrower registers the Pool and pairs of underlying collateral and debt tokens through `setProtection`. Repayment requires variable debt and e-mode off.
+3. The borrower approves the Protector to spend each collateral aToken, such as aWETH. Pairs with the same collateral share its allowance.
 4. During a fill, the adapter repays the selected variable debt before withdrawing collateral from the Pool.
 5. The adapter resupplies unsold collateral to the Pool. If the supply cap is full or the refund is too small to mint a share, the borrower receives it in their wallet.
 
