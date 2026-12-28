@@ -3,6 +3,8 @@ src = 'src'
 test = 'test'
 out = 'out'
 libs = ['lib']
+# Routed Aave tests deploy the upstream router with the local Settlement address.
+fs_permissions = [{ access = "read", path = "./test/vendored/FlashLoanRouter.json" }]
 
 # Pinned so the compiled bytecode, and therefore every CREATE2 address, is reproducible.
 solc_version = "0.8.30"
