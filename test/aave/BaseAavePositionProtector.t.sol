@@ -26,7 +26,8 @@ import {MockBaseAavePositionProtector} from "../helpers/MockBaseAavePositionProt
 import {GPv2TradeEncoder} from "../vendored/GPv2TradeEncoder.sol";
 
 contract BaseAavePositionProtectorTest is CoWProtocol {
-    uint128 public constant FLASHLOAN_PREMIUM_TOTAL = 500;
+    uint128 internal constant DEFAULT_PREMIUM_BPS = 500;
+    uint128 public FLASHLOAN_PREMIUM_TOTAL = DEFAULT_PREMIUM_BPS;
 
     uint256 internal constant INITIAL_COLLATERAL = 100;
     uint256 internal constant INITIAL_DEBT = 100;
@@ -41,7 +42,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
     uint256 internal constant PRINCIPAL = 40;
     uint256 internal constant FLASH_LOAN_REPAYMENT =
-        PRINCIPAL + PRINCIPAL * FLASHLOAN_PREMIUM_TOTAL / ConditionalOrdersUtilsLib.MAX_BPS;
+        PRINCIPAL + PRINCIPAL * DEFAULT_PREMIUM_BPS / ConditionalOrdersUtilsLib.MAX_BPS;
     uint256 internal constant SELL_LIMIT = 50;
     uint256 internal constant BUY_AMOUNT = 50;
     uint256 internal constant SETTLEMENT_LIQUIDITY = 2 * BUY_AMOUNT;
@@ -626,7 +627,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         _expectFillRevert(IAavePositionProtector.InvalidLoan.selector);
     }
 
-    function test_partialBuyReusesFullLoanHint() external {
+    function testFuzz_partialBuyReusesFullLoanHint(bool premiumIncreases) external {
         // Buying 50 covers 47 principal and a 5% premium rounded up to 3.
         uint256 fullPrincipal = 47;
         GPv2Interaction.Data[][3] memory interactions;
@@ -639,12 +640,13 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         _fill(quotedTrades, interactions, fullPrincipal);
         assertEq(protector.quoteInputs().position.debt, 20);
 
-        // The same hint now exceeds the remaining debt. This fill covers 20 plus 1.
+        // The same hint now exceeds the remaining debt. A higher premium leaves one less unit for principal.
+        if (premiumIncreases) FLASHLOAN_PREMIUM_TOTAL = 625;
         protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
         quotedTrades[0].executedAmount = 21;
-        _expectFlashLoan(20);
+        _expectFlashLoan(premiumIncreases ? 19 : 20);
         _fill(quotedTrades, interactions, fullPrincipal);
-        assertEq(protector.quoteInputs().position.debt, 0);
+        assertEq(protector.quoteInputs().position.debt, premiumIncreases ? 1 : 0);
         assertEq(token1.balanceOf(BORROWER), 0);
     }
 

@@ -119,6 +119,15 @@ contract AaveV4PositionProtectorForkTest is Test {
         deal(address(USDC), address(SETTLEMENT), USDC.balanceOf(address(SETTLEMENT)) + usdcDebt);
     }
 
+    function test_partialBuyUsesTheSameLoanHintForBothFills() external onFork {
+        Fill memory fill = _previewFill(SELL_LIMIT);
+        uint256 first = fill.order.buyAmount / 100;
+        _settle(fill, first);
+        assertEq(SETTLEMENT.filledAmount(fill.uid), first);
+        _settle(fill, fill.order.buyAmount - first);
+        assertEq(SETTLEMENT.filledAmount(fill.uid), fill.order.buyAmount);
+    }
+
     function test_success_fillRepaysUsdcAndResuppliesUnsoldWeth() external onFork {
         IAavePositionProtector.PositionQuoteData memory quote = protector.quoteInputs();
         assertGt(quote.position.collateralBalance, 0);
@@ -458,6 +467,10 @@ contract AaveV4PositionProtectorForkTest is Test {
     }
 
     function _settle(Fill memory fill) internal {
+        _settle(fill, fill.order.buyAmount);
+    }
+
+    function _settle(Fill memory fill, uint256 executedAmount) internal {
         IERC20[] memory tokens = new IERC20[](2);
         tokens[0] = WETH;
         tokens[1] = USDC;
@@ -476,7 +489,7 @@ contract AaveV4PositionProtectorForkTest is Test {
             appData: order.appData,
             feeAmount: 0,
             flags: GPv2TradeEncoder.encodeFlags(order, GPv2Signing.Scheme.Eip1271),
-            executedAmount: order.buyAmount,
+            executedAmount: executedAmount,
             signature: abi.encodePacked(address(protector), fill.signature)
         });
 
