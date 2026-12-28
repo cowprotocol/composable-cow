@@ -63,6 +63,8 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     GPv2Trade.Data[] internal quotedTrades;
     bool internal repeatLenderCallback;
 
+    IAavePositionProtector.TokenPair internal pair;
+
     function setUp() public override {
         super.setUp();
 
@@ -87,16 +89,16 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
         vm.startPrank(BORROWER);
         token0.approve(address(protector), INITIAL_COLLATERAL);
+        pair = IAavePositionProtector.TokenPair(OZToken(address(token0)), OZToken(address(token1)));
         protector.setProtection(
             IAavePositionProtector.PositionProtectionConfig({
                 market: address(this),
-                collateralToken: OZToken(address(token0)),
-                debtToken: OZToken(address(token1)),
                 triggerHF: TRIGGER_HF,
                 targetHF: TARGET_HF,
                 expiry: 0,
                 maxOraclePriceDiscountBps: 0
-            })
+            }),
+            pair
         );
         vm.stopPrank();
         quotedTrades.push(_trade(DEFAULT_APP_DATA));
@@ -112,7 +114,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     }
 
     function test_success_quoteIncludesCollateralAndLoanTerms() external {
-        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs()[0];
 
         assertEq(protector.borrower(), BORROWER);
         assertTrue(inputs.needsProtection);
@@ -125,7 +127,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         vm.prank(BORROWER);
         token0.approve(address(protector), 0);
 
-        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs()[0];
 
         assertTrue(inputs.needsProtection);
         assertEq(inputs.position.collateralBalance, 0);
@@ -135,7 +137,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     function test_success_recoveredPositionNeedsNoNewQuoteAndRejectsOldFill() external {
         protector.setHealthFactors(HF_ABOVE_TRIGGER, HEALTH_FACTOR_AFTER_REPAYMENT);
 
-        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs()[0];
 
         assertTrue(protector.isProtectionActive());
         assertEq(inputs.config.market, address(this));
@@ -149,61 +151,59 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     }
 
     function test_revertWhen_InvalidConfig_marketIsZero() external {
-        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs()[0].config;
         config.market = address(0);
 
         vm.prank(BORROWER);
         vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
-        protector.setProtection(config);
+        protector.setProtection(config, pair);
 
-        assertEq(protector.quoteInputs().config.market, address(this));
+        assertEq(protector.quoteInputs()[0].config.market, address(this));
     }
 
     function test_revertWhen_BorrowerOnly_otherAccountChangesProtection() external {
-        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs()[0].config;
 
         vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
-        protector.setProtection(config);
+        protector.setProtection(config, pair);
 
         vm.expectRevert(IAavePositionProtector.BorrowerOnly.selector);
         protector.cancel();
     }
 
     function test_revertWhen_UnsupportedPosition_tokensAreIdentical() external {
-        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
-        config.debtToken = config.collateralToken;
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs()[0].config;
+        pair.debtToken = pair.collateralToken;
 
         vm.prank(BORROWER);
         vm.expectRevert(IAavePositionProtector.UnsupportedPosition.selector);
-        protector.setProtection(config);
+        protector.setProtection(config, pair);
     }
 
     function test_success_cancelDeactivatesConfigWithoutExpiry() external {
         vm.prank(BORROWER);
         protector.cancel();
 
-        (address market,,,,,,) = protector.config();
+        (address market,,,,) = protector.config();
         assertEq(market, address(0));
         assertFalse(protector.isProtectionActive());
     }
 
     function test_success_cancelRemovesExpiredRegistration() external {
-        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs()[0].config;
         config.expiry = uint32(block.timestamp + 1 seconds);
         bytes32 key = registry.hash(IConditionalOrder.ConditionalOrderParams(HANDLER, 0, ""));
         vm.prank(BORROWER);
-        protector.setProtection(config);
+        protector.setProtection(config, pair);
         assertTrue(protector.isProtectionActive());
         vm.warp(config.expiry);
 
         // The config has expired, but the registry still holds the order.
-        (address market, uint32 expiry, OZToken collateral,, OZToken debt,,) = protector.config();
+        (address market, uint32 expiry,,,) = protector.config();
         assertEq(market, config.market);
         assertEq(expiry, config.expiry);
-        assertEq(address(collateral), address(token0));
-        assertEq(address(debt), address(token1));
         assertFalse(protector.isProtectionActive());
-        assertEq(protector.quoteInputs().config.market, address(0));
+        assertEq(protector.quoteInputs().length, 0);
         assertTrue(registry.singleOrders(address(protector), key));
 
         vm.startPrank(BORROWER);
@@ -308,7 +308,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL - COLLATERAL_SOLD);
         assertEq(token1.balanceOf(BORROWER), BUY_AMOUNT - FLASH_LOAN_REPAYMENT);
         assertEq(settlement.filledAmount(abi.encodePacked(digest, address(protector), ORDER_VALID_TO)), BUY_AMOUNT);
-        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs()[0];
         assertEq(inputs.position.debt, INITIAL_DEBT - PRINCIPAL);
         assertGe(inputs.position.healthFactor, TARGET_HF);
         assertEq(token0.balanceOf(address(protector)), prefundedCollateral);
@@ -380,7 +380,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         );
         _fill(trades);
 
-        assertEq(protector.quoteInputs().position.debt, INITIAL_DEBT);
+        assertEq(protector.quoteInputs()[0].position.debt, INITIAL_DEBT);
         assertEq(token0.balanceOf(BORROWER), INITIAL_COLLATERAL);
         assertEq(token0.allowance(BORROWER, address(protector)), INITIAL_COLLATERAL);
         assertEq(token1.balanceOf(BORROWER), 0);
@@ -390,7 +390,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
     function test_revertWhen_InvalidConfig_borrowerChangesProtectionDuringSettlement() external {
         GPv2Trade.Data[] memory trades = _singleTrade();
-        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs()[0].config;
         GPv2Interaction.Data[][3] memory interactions;
         interactions[0] = new GPv2Interaction.Data[](1);
         interactions[0][0] =
@@ -461,7 +461,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     function checkRegistrationLocked(IAavePositionProtector.PositionProtectionConfig calldata config) external {
         vm.prank(BORROWER);
         vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
-        protector.setProtection(config);
+        protector.setProtection(config, pair);
 
         vm.prank(BORROWER);
         vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
@@ -539,7 +539,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
     function _assertRescueAt(uint256 healthFactor) internal {
         protector.setHealthFactors(healthFactor, HEALTH_FACTOR_AFTER_REPAYMENT);
-        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs();
+        IAavePositionProtector.PositionQuoteData memory inputs = protector.quoteInputs()[0];
         GPv2Trade.Data[] memory trades = _singleTrade();
 
         assertEq(inputs.position.healthFactor, healthFactor);
@@ -548,7 +548,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
         _fill(trades);
 
-        inputs = protector.quoteInputs();
+        inputs = protector.quoteInputs()[0];
         assertEq(inputs.position.debt, INITIAL_DEBT - PRINCIPAL);
         assertGe(inputs.position.healthFactor, TARGET_HF);
         assertFalse(inputs.needsProtection);
@@ -579,13 +579,13 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     }
 
     function test_isProtectionNeededChecksTokensAndExpiry() external {
-        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs()[0].config;
         config.expiry = uint32(block.timestamp + 1 hours);
         vm.prank(BORROWER);
-        protector.setProtection(config);
+        protector.setProtection(config, pair);
 
-        address sell = address(config.collateralToken);
-        address buy = address(config.debtToken);
+        address sell = address(pair.collateralToken);
+        address buy = address(pair.debtToken);
         assertTrue(protector.isProtectionNeeded(sell, buy, config.expiry));
         assertFalse(protector.isProtectionNeeded(address(this), buy, config.expiry));
         assertFalse(protector.isProtectionNeeded(sell, address(this), config.expiry));
@@ -609,7 +609,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         GPv2Interaction.Data[][3] memory interactions;
         _expectFlashLoan(24);
         _fill(quotedTrades, interactions, 24);
-        assertEq(protector.quoteInputs().position.debt, INITIAL_DEBT - 24);
+        assertEq(protector.quoteInputs()[0].position.debt, INITIAL_DEBT - 24);
     }
 
     function test_partialBuyReducesSolverLoanWhenPremiumRoundsUp() external {
@@ -618,7 +618,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         GPv2Interaction.Data[][3] memory interactions;
         _expectFlashLoan(28);
         _fill(quotedTrades, interactions, 29);
-        assertEq(protector.quoteInputs().position.debt, INITIAL_DEBT - 28);
+        assertEq(protector.quoteInputs()[0].position.debt, INITIAL_DEBT - 28);
     }
 
     function test_revertWhen_InvalidLoan_partialBuyCannotCoverOneUnitPlusPremium() external {
@@ -638,7 +638,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         quotedTrades[0].executedAmount = 29;
         _expectFlashLoan(27);
         _fill(quotedTrades, interactions, fullPrincipal);
-        assertEq(protector.quoteInputs().position.debt, 20);
+        assertEq(protector.quoteInputs()[0].position.debt, 20);
 
         // The same hint now exceeds the remaining debt. A higher premium leaves one less unit for principal.
         if (premiumIncreases) FLASHLOAN_PREMIUM_TOTAL = 625;
@@ -646,7 +646,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         quotedTrades[0].executedAmount = 21;
         _expectFlashLoan(premiumIncreases ? 19 : 20);
         _fill(quotedTrades, interactions, fullPrincipal);
-        assertEq(protector.quoteInputs().position.debt, premiumIncreases ? 1 : 0);
+        assertEq(protector.quoteInputs()[0].position.debt, premiumIncreases ? 1 : 0);
         assertEq(token1.balanceOf(BORROWER), 0);
     }
 
@@ -670,7 +670,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         );
         _fill(trades, interactions, 16);
         assertEq(settlement.filledAmount(uid), 30);
-        assertEq(protector.quoteInputs().position.debt, INITIAL_DEBT - 24);
+        assertEq(protector.quoteInputs()[0].position.debt, INITIAL_DEBT - 24);
         protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
         // The 25-unit debit fits the remaining budget of 35 but exceeds this fill's limit of 20.
         protector.setOraclePrices(1, 2, TOKEN_DECIMALS, TOKEN_DECIMALS);
@@ -706,7 +706,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
     function test_remainderUsesCurrentConfigAfterCancellationAndRegistration() external {
         (GPv2Trade.Data[] memory trades, bytes memory uid) = _firstPartialFill(TARGET_HF);
-        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs().config;
+        IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs()[0].config;
         trades[0].executedAmount = 20;
         GPv2Interaction.Data[][3] memory interactions;
         vm.prank(BORROWER);
@@ -716,7 +716,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
         config.triggerHF = TRIGGER_HF - 1;
         vm.prank(BORROWER);
-        protector.setProtection(config);
+        protector.setProtection(config, pair);
         protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
         vm.expectRevert(abi.encodeWithSelector(IAavePositionProtector.IneligibleHealthFactor.selector, TRIGGER_HF));
         _fill(trades, interactions, 16);

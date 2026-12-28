@@ -32,18 +32,26 @@ interface IAavePositionProtector {
         uint256 collateralDebitBuffer;
     }
 
-    /// @notice Market, tokens and sale limits the borrower chose.
+    /// @notice Collateral and debt approved together for a V4 repayment.
+    struct ReservePairV4 {
+        uint256 collateralReserveId;
+        uint256 debtReserveId;
+    }
+
+    /// @notice Underlying tokens the borrower approved together.
+    struct TokenPair {
+        IERC20 collateralToken;
+        IERC20 debtToken;
+    }
+
+    /// @notice Market and sale limits the borrower chose.
     struct PositionProtectionConfig {
         /// @notice V3 Pool or V4 Spoke holding the borrower's position.
         address market;
         /// @notice Unix expiry time, or zero for no expiry.
         uint32 expiry;
-        /// @notice Collateral token the borrower chose to sell.
-        IERC20 collateralToken;
         /// @notice Trigger at or below this health factor, with 1 written as 1e18.
         uint64 triggerHF;
-        /// @notice Token used to repay the debt.
-        IERC20 debtToken;
         /// @notice Health factor the order must reach by its final fill, with 1 written as 1e18.
         uint64 targetHF;
         /// @notice Largest allowed discount on collateral sold, in basis points below the oracle price.
@@ -54,8 +62,10 @@ interface IAavePositionProtector {
     struct PositionQuoteData {
         /// @notice Health factor at or below the trigger, even if a sale is unavailable.
         bool needsProtection;
-        /// @notice Current config, or an empty config for a missing or expired config.
+        /// @notice Current config.
         PositionProtectionConfig config;
+        /// @notice Tokens selected for this quote.
+        TokenPair pair;
         /// @notice Aave balances, health factor and amount approved for withdrawal.
         Position position;
         /// @notice Oracle value of one whole collateral token in the market's reference units.
@@ -97,6 +107,8 @@ interface IAavePositionProtector {
     error PriceBelowOracleFloor(uint256 proceeds, uint256 minimum);
     /// @notice The final fill left the health factor below target.
     error TargetHealthFactorMissed(uint256 healthFactor);
+    /// @notice The oracle gave a price of zero.
+    error InvalidOraclePrice();
     /// @notice The fill failed to reduce the selected variable debt.
     error DebtNotReduced();
     /// @notice Unexpected balance or allowance during settlement or repayment.
@@ -105,27 +117,17 @@ interface IAavePositionProtector {
     /// @notice Returns the borrower's saved config, even after expiry.
     /// @return market V3 Pool or V4 Spoke, or zero if no config is registered.
     /// @return expiry Unix time when the config ends, or zero for no expiry.
-    /// @return collateralToken Token the borrower chose to sell.
     /// @return triggerHF Health factor at or below which a fill can execute, scaled by 1e18.
-    /// @return debtToken Token used to repay the debt.
     /// @return targetHF Minimum health factor at the final fill, scaled by 1e18.
     /// @return maxOraclePriceDiscountBps Largest allowed discount from the oracle price, in basis points.
     function config()
         external
         view
-        returns (
-            address market,
-            uint32 expiry,
-            IERC20 collateralToken,
-            uint64 triggerHF,
-            IERC20 debtToken,
-            uint64 targetHF,
-            uint16 maxOraclePriceDiscountBps
-        );
+        returns (address market, uint32 expiry, uint64 triggerHF, uint64 targetHF, uint16 maxOraclePriceDiscountBps);
 
-    /// @notice Checks the token pair and trigger with one read of the position.
+    /// @notice Checks all approved pairs in registration order.
     /// @return inputs Config and position, plus prices and loan terms when a sale is possible.
-    function quoteInputs() external view returns (PositionQuoteData memory inputs);
+    function quoteInputs() external view returns (PositionQuoteData[] memory inputs);
 
     /// @notice Clears the config and its CoW order, even after expiry or cancellation.
     /// @dev A later config can make an unexpired order eligible again, including its unfilled remainder.

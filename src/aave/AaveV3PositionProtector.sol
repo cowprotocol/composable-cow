@@ -30,11 +30,11 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     using ReserveConfiguration for DataTypes.ReserveConfigurationMap;
     using UserConfiguration for DataTypes.UserConfigurationMap;
 
-    /// @notice The Pool's oracle returned zero for the collateral or debt asset.
-    error InvalidOraclePrice();
-
     /// @notice Aave registry this protector trusts to identify V3 markets.
     IPoolAddressesProviderRegistry internal immutable PROVIDER_REGISTRY;
+
+    /// @notice Underlying tokens approved together for repayment.
+    TokenPair[] internal pairs;
 
     constructor(
         IConditionalOrder handler_,
@@ -50,23 +50,43 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     }
 
     /// @notice Sets the borrower's protection config. The borrower can supply collateral and approve its aTokens later.
-    /// @param newConfig The Pool, collateral and debt assets, health factor limits, price discount and expiry.
-    function setProtection(PositionProtectionConfig calldata newConfig) external onlyBorrower whenIdle {
+    /// @param newConfig The Pool, health factor limits, price discount and expiry.
+    /// @param pairs_ Approved collateral and debt tokens.
+    function setProtection(PositionProtectionConfig calldata newConfig, TokenPair[] calldata pairs_)
+        external
+        onlyBorrower
+        whenIdle
+    {
+        require(pairs_.length != 0, InvalidConfig());
         // A registered Aave market must identify this Pool as its own.
         IPool pool = IPool(newConfig.market);
         require(_isRegisteredPool(pool), UnsupportedPosition());
 
-        // Both assets must be listed. We use the aToken to withdraw collateral and the variable debt token to read debt.
-        IERC20 aToken = _aToken(pool, newConfig.collateralToken);
-        IERC20 variableDebtToken = _variableDebtToken(pool, newConfig.debtToken);
-        require(address(aToken) != address(0) && address(variableDebtToken) != address(0), UnsupportedPosition());
-
+        _clearPairs(pairs);
+        for (uint256 i; i < pairs_.length; ++i) {
+            TokenPair calldata pair = pairs_[i];
+            IERC20 aToken = _aToken(pool, pair.collateralToken);
+            IERC20 variableDebtToken = _variableDebtToken(pool, pair.debtToken);
+            require(address(aToken) != address(0) && address(variableDebtToken) != address(0), UnsupportedPosition());
+            _approvePair(pair.collateralToken, pair.debtToken);
+            pairs.push(pair);
+        }
         _setProtection(newConfig);
     }
 
+    /// @notice Return the shared config and all approved token pairs.
+    function getConfig() external view returns (PositionProtectionConfig memory, TokenPair[] memory) {
+        return (config, config.market == address(0) ? new TokenPair[](0) : pairs);
+    }
+
+    /// @notice Returns the quote inputs for each approved pair.
+    function quoteInputs() external view override returns (PositionQuoteData[] memory) {
+        return _quoteInputs(pairs);
+    }
+
     /// @inheritdoc BaseAavePositionProtector
-    function _repayPositionDebt(PositionProtectionConfig memory config, uint256 repayment) internal override {
-        IERC20 debt = config.debtToken;
+    function _repayPositionDebt(TokenPair memory tokens, uint256 repayment) internal override {
+        IERC20 debt = tokens.debtToken;
         IPool pool = IPool(config.market);
 
         // Repay the borrower's variable debt and clear any allowance the Pool did not use.
@@ -76,14 +96,10 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     }
 
     /// @inheritdoc BaseAavePositionProtector
-    function _withdrawCollateral(PositionProtectionConfig memory config, uint256 amount)
-        internal
-        override
-        returns (uint256 spent)
-    {
+    function _withdrawCollateral(TokenPair memory tokens, uint256 amount) internal override returns (uint256 spent) {
         IPool pool = IPool(config.market);
-        address collateralAsset = address(config.collateralToken);
-        IERC20 aToken = _aToken(pool, config.collateralToken);
+        address collateralAsset = address(tokens.collateralToken);
+        IERC20 aToken = _aToken(pool, tokens.collateralToken);
 
         // A transfer uses up allowance, so read the borrower's limit before moving any aTokens.
         uint256 allowance = aToken.allowance(BORROWER, address(this));
@@ -106,13 +122,13 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     }
 
     /// @inheritdoc BaseAavePositionProtector
-    function _refundUnusedCollateral(PositionProtectionConfig memory config, uint256 amount)
+    function _refundUnusedCollateral(TokenPair memory tokens, uint256 amount)
         internal
         override
         returns (uint256 refunded)
     {
         IPool pool = IPool(config.market);
-        IERC20 collateral = config.collateralToken;
+        IERC20 collateral = tokens.collateralToken;
         IERC20 aToken = _aToken(pool, collateral);
         uint256 suppliedBefore = _balance(aToken, BORROWER);
 
@@ -148,7 +164,12 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     }
 
     /// @inheritdoc BaseAavePositionProtector
-    function _position(PositionProtectionConfig memory config) internal view override returns (Position memory p) {
+    function _position(PositionProtectionConfig memory config, TokenPair memory tokens)
+        internal
+        view
+        override
+        returns (Position memory p)
+    {
         // Aave can replace the Pool or remove its provider after the borrower registers a config.
         IPool pool = IPool(config.market);
         if (!_isRegisteredPool(pool)) {
@@ -161,7 +182,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         p.healthFactor = _healthFactor(address(pool));
 
         // Aave accepts repayments on a frozen debt reserve as long as it is listed, active and unpaused.
-        DataTypes.ReserveDataLegacy memory debtReserve = pool.getReserveData(address(config.debtToken));
+        DataTypes.ReserveDataLegacy memory debtReserve = pool.getReserveData(address(tokens.debtToken));
         if (
             debtReserve.variableDebtTokenAddress == address(0) || !debtReserve.configuration.getActive()
                 || debtReserve.configuration.getPaused()
@@ -175,7 +196,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         if (debt == 0) return p;
 
         // A fill withdraws collateral and can deposit the unsold amount back. A frozen reserve blocks that deposit.
-        address collateralAsset = address(config.collateralToken);
+        address collateralAsset = address(tokens.collateralToken);
         DataTypes.ReserveDataLegacy memory collateral = pool.getReserveData(collateralAsset);
         if (
             collateral.aTokenAddress == address(0) || !collateral.configuration.getActive()
@@ -209,12 +230,12 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     }
 
     /// @inheritdoc BaseAavePositionProtector
-    function _debtBalance(PositionProtectionConfig memory config) internal view override returns (uint256) {
-        return _balance(_variableDebtToken(IPool(config.market), config.debtToken), BORROWER);
+    function _debtBalance(TokenPair memory tokens) internal view override returns (uint256) {
+        return _balance(_variableDebtToken(IPool(config.market), tokens.debtToken), BORROWER);
     }
 
     /// @inheritdoc BaseAavePositionProtector
-    function _marketPrices(PositionProtectionConfig memory config)
+    function _marketPrices(TokenPair memory tokens)
         internal
         view
         override
@@ -222,8 +243,8 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
     {
         IPool pool = IPool(config.market);
         IPriceOracleGetter oracle = IPriceOracleGetter(pool.ADDRESSES_PROVIDER().getPriceOracle());
-        (collateralPrice, collateralDecimals) = _priceAndDecimals(pool, oracle, config.collateralToken);
-        (debtPrice, debtDecimals) = _priceAndDecimals(pool, oracle, config.debtToken);
+        (collateralPrice, collateralDecimals) = _priceAndDecimals(pool, oracle, tokens.collateralToken);
+        (debtPrice, debtDecimals) = _priceAndDecimals(pool, oracle, tokens.debtToken);
     }
 
     /// @dev Reads the oracle price for one whole token and the decimals used by the Pool.
@@ -233,8 +254,6 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         returns (uint256 price, uint8 decimals)
     {
         price = oracle.getAssetPrice(address(token));
-        require(price != 0, InvalidOraclePrice());
-
         decimals = uint8(pool.getConfiguration(address(token)).getDecimals());
     }
 
