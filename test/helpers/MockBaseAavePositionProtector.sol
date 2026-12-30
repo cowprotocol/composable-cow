@@ -84,7 +84,7 @@ contract MockBaseAavePositionProtector is BaseAavePositionProtector {
         p.healthFactor = healthFactor;
         p.allowance = pair.collateralToken.allowance(BORROWER, address(this));
 
-        if (p.allowance != 0 && p.debt != 0 && _isInTriggerRange(p.healthFactor, config.triggerHF)) {
+        if (p.allowance != 0 && p.debt != 0 && _isInTriggerRange(p.healthFactor, config.deleverageTriggerHF)) {
             p.collateralBalance = pair.collateralToken.balanceOf(BORROWER);
         }
     }

@@ -30,6 +30,7 @@ import {ComposableCoW} from "../../src/ComposableCoW.sol";
 import {IConditionalOrder} from "../../src/interfaces/IConditionalOrder.sol";
 import {IWETH} from "../helpers/IWETH.sol";
 import {GPv2TradeEncoder} from "../vendored/GPv2TradeEncoder.sol";
+import {IPool} from "aave-v3-origin/contracts/interfaces/IPool.sol";
 
 /// @dev Set ETH_RPC_URL to an Ethereum archive endpoint to run the fork suite.
 contract AaveV4PositionProtectorForkTest is Test {
@@ -40,7 +41,8 @@ contract AaveV4PositionProtectorForkTest is Test {
         bytes signature;
         /// @notice CoW order UID used to verify the fill in Settlement.
         bytes uid;
-        uint256 spent; // WETH sold by the solver.
+        uint256 spent;
+        uint256 principal;
     }
 
     ISpoke internal constant SPOKE = ISpoke(0x94e7A5dCbE816e498b89aB752661904E2F56c485);
@@ -71,15 +73,20 @@ contract AaveV4PositionProtectorForkTest is Test {
     IConditionalOrder.ConditionalOrderParams internal orderParams;
     AaveV4PositionProtector internal protector;
 
-    modifier onFork() {
-        vm.skip(!forkEnabled);
-        _;
-    }
+    // The 5 bps premium applies to all 2,010 USDC, including the 10 USDC left after the swap.
+    uint256 constant LOAN = 2_010e6;
+    uint256 constant SPENT = 2_000e6;
+    uint256 constant BORROWED = 2_001_005_000;
+    uint256 constant FINAL_DEBT = 9_601_005_002;
+    uint64 constant FINAL_HF = 1_637_646_778_860_030_203;
+    // The sample trade pays 2,001.005 USDC for WETH worth about 1,702 USDC at the fork block.
+    uint16 constant LEVERAGE_BPS = 1_755;
+    uint256 constant BORROW_LIMIT = 21_000e6;
+
+    address internal aUsdc;
 
     function setUp() public {
         uint256 forkBlock = 26_500_000; // Freeze the prices, fees and permissions used below.
-        uint256 wethSupply = 0.0706 ether;
-        uint256 usdcDebt = 92e6;
         string memory rpc = vm.envOr("ETH_RPC_URL", string(""));
         if (bytes(rpc).length == 0) return;
         vm.createSelectFork(rpc, forkBlock);
@@ -91,8 +98,28 @@ contract AaveV4PositionProtectorForkTest is Test {
         protector = new AaveV4PositionProtector(
             handler, REGISTRY, CoWSettlement(address(SETTLEMENT)), LENDER, ROUTER, borrower, GIVER, TAKER
         );
+    }
 
+    modifier onFork() {
+        vm.skip(!forkEnabled);
         // Open a WETH-backed USDC loan just below the protection trigger.
+        _openPosition(0.0706 ether, 92e6);
+        deal(address(USDC), address(SETTLEMENT), USDC.balanceOf(address(SETTLEMENT)) + 92e6);
+        _;
+    }
+
+    modifier leverageFork() {
+        vm.skip(!forkEnabled);
+        _openPosition(10 ether, 7_600e6);
+        aUsdc = IPool(address(LENDER)).getReserveAToken(address(USDC));
+        deal(address(USDC), address(protector), 20e6);
+        deal(address(WETH), address(protector), 0.1 ether);
+        // The solver supplies WETH for this BUY.
+        deal(address(WETH), address(SETTLEMENT), WETH.balanceOf(address(SETTLEMENT)) + 2 ether);
+        _;
+    }
+
+    function _openPosition(uint256 wethSupply, uint256 usdcDebt) internal {
         uint256 wstEthSupply = 0.02 ether;
         IERC20 wstEth = IERC20(SPOKE.getReserve(WSTETH_ID).underlying);
         deal(address(wstEth), borrower, wstEthSupply);
@@ -116,9 +143,6 @@ contract AaveV4PositionProtectorForkTest is Test {
         vm.stopPrank();
 
         _setProtection(TARGET_HF, DISCOUNT_BPS);
-
-        // Pre-fund Settlement with USDC for the largest fill in this suite.
-        deal(address(USDC), address(SETTLEMENT), USDC.balanceOf(address(SETTLEMENT)) + usdcDebt);
     }
 
     function test_success_signedPairSurvivesReorderingButNotRemoval() external onFork {
@@ -132,7 +156,7 @@ contract AaveV4PositionProtectorForkTest is Test {
         pairs[0] = IAavePositionProtector.ReservePairV4(WETH_ID, GHO_ID);
         pairs[1] = IAavePositionProtector.ReservePairV4(WETH_ID, USDC_ID);
         vm.prank(borrower);
-        protector.setProtection(SPOKE, pairs, TRIGGER_HF, TARGET_HF, DISCOUNT_BPS, 0);
+        protector.setProtection(SPOKE, pairs, TRIGGER_HF, 0, TARGET_HF, DISCOUNT_BPS, 0);
         address feed = IAaveOracle(SPOKE.ORACLE()).getReserveSource(GHO_ID);
         vm.mockCall(feed, abi.encodeCall(IPriceFeed.latestAnswer, ()), abi.encode(int256(0)));
         vm.expectRevert(abi.encodeWithSelector(IAaveOracle.InvalidPrice.selector, GHO_ID));
@@ -154,13 +178,13 @@ contract AaveV4PositionProtectorForkTest is Test {
         vm.startPrank(borrower);
         vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
         protector.setProtection(
-            SPOKE, new IAavePositionProtector.ReservePairV4[](0), TRIGGER_HF, TARGET_HF, DISCOUNT_BPS, 0
+            SPOKE, new IAavePositionProtector.ReservePairV4[](0), TRIGGER_HF, 0, TARGET_HF, DISCOUNT_BPS, 0
         );
         IAavePositionProtector.ReservePairV4[] memory pairs = new IAavePositionProtector.ReservePairV4[](2);
         pairs[0] = IAavePositionProtector.ReservePairV4(WETH_ID, GHO_ID);
         pairs[1] = IAavePositionProtector.ReservePairV4(WETH_ID, USDC_ID);
         vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
-        protector.setProtection(SPOKE, pairs, TRIGGER_HF, TARGET_HF, DISCOUNT_BPS, 0);
+        protector.setProtection(SPOKE, pairs, TRIGGER_HF, 0, TARGET_HF, DISCOUNT_BPS, 0);
         vm.stopPrank();
         (, pairs) = protector.getConfig();
         assertEq(pairs[0].debtReserveId, USDC_ID);
@@ -521,7 +545,7 @@ contract AaveV4PositionProtectorForkTest is Test {
     function _setPair(uint256 collateral, uint256 debt, uint64 target, uint16 discount, uint32 expiry) internal {
         IAavePositionProtector.ReservePairV4[] memory pairs = new IAavePositionProtector.ReservePairV4[](1);
         pairs[0] = IAavePositionProtector.ReservePairV4(collateral, debt);
-        protector.setProtection(SPOKE, pairs, TRIGGER_HF, target, discount, expiry);
+        protector.setProtection(SPOKE, pairs, TRIGGER_HF, 0, target, discount, expiry);
     }
 
     function _settle(Fill memory fill) internal {
@@ -530,8 +554,8 @@ contract AaveV4PositionProtectorForkTest is Test {
 
     function _settle(Fill memory fill, uint256 executedAmount) internal {
         IERC20[] memory tokens = new IERC20[](2);
-        tokens[0] = WETH;
-        tokens[1] = USDC;
+        tokens[0] = fill.order.sellToken;
+        tokens[1] = fill.order.buyToken;
         uint256[] memory prices = new uint256[](2);
         prices[0] = fill.order.buyAmount;
         prices[1] = fill.spent;
@@ -554,7 +578,7 @@ contract AaveV4PositionProtectorForkTest is Test {
         GPv2Interaction.Data[][3] memory interactions;
         bytes memory settlement = abi.encodeCall(GPv2Settlement.settle, (tokens, prices, trades, interactions));
         Loan.Data[] memory loans = new Loan.Data[](1);
-        loans[0] = Loan.Data(PRINCIPAL, address(protector), address(LENDER), address(USDC));
+        loans[0] = Loan.Data(fill.principal, address(protector), address(LENDER), address(USDC));
 
         vm.prank(SOLVER);
         ROUTER.flashLoanAndSettle(loans, settlement);
@@ -567,12 +591,409 @@ contract AaveV4PositionProtectorForkTest is Test {
                 WETH, USDC, sellLimit, PRINCIPAL + premium, keccak256("fork quote"), uint32(block.timestamp + 5 minutes)
             )
         );
+        return _quote(input, PRINCIPAL, WETH_SOLD);
+    }
+
+    function _quote(bytes memory input, uint256 principal, uint256 spent) internal view returns (Fill memory fill) {
         (fill.order, fill.signature) =
             REGISTRY.getTradeableOrderWithSignature(address(protector), orderParams, input, new bytes32[](0));
         fill.uid = new bytes(56);
         GPv2Order.packOrderUidParams(
             fill.uid, GPv2Order.hash(fill.order, SETTLEMENT.domainSeparator()), address(protector), fill.order.validTo
         );
-        fill.spent = WETH_SOLD;
+        fill.spent = spent;
+        fill.principal = principal;
+    }
+
+    function test_leverage_managers() external leverageFork {
+        address caller = address(protector);
+        bytes32 unrelatedBefore = _unrelatedState();
+        uint256 sharesBefore = SPOKE.getUserSuppliedShares(WETH_ID, borrower);
+        uint256 debtBefore = _usdcDebt();
+        vm.startPrank(caller);
+        WETH.approve(address(GIVER), 0.1 ether);
+        (uint256 added,) = GIVER.supplyOnBehalfOf(address(SPOKE), WETH_ID, 0.1 ether, borrower);
+        assertGt(added, 0);
+        assertEq(SPOKE.getUserSuppliedShares(WETH_ID, borrower), sharesBefore + added);
+        assertEq(WETH.balanceOf(caller), 0);
+        vm.expectRevert(abi.encodeWithSelector(ITakerPositionManager.InsufficientBorrowAllowance.selector, 0, BORROWED));
+        TAKER.borrowOnBehalfOf(address(SPOKE), USDC_ID, BORROWED, borrower);
+        vm.stopPrank();
+
+        _approveBorrow(BORROW_LIMIT);
+        vm.prank(caller);
+        TAKER.borrowOnBehalfOf(address(SPOKE), USDC_ID, BORROWED, borrower);
+        assertEq(USDC.balanceOf(caller), 20e6 + BORROWED);
+        assertEq(WETH.allowance(caller, address(GIVER)), 0);
+        assertEq(_usdcDebt() - debtBefore, BORROWED + 1);
+        assertEq(BORROW_LIMIT - _borrowAllowance(), _usdcDebt() - debtBefore);
+        assertEq(_unrelatedState(), unrelatedBefore);
+    }
+
+    function test_leverage_requiresFiniteConsentAboveTarget() external leverageFork {
+        (, IAavePositionProtector.ReservePairV4[] memory pairs) = protector.getConfig();
+        uint32 expiry = uint32(block.timestamp + 1);
+        vm.startPrank(borrower);
+        vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
+        protector.setProtection(SPOKE, pairs, TRIGGER_HF, 5 ether, TARGET_HF, DISCOUNT_BPS, expiry);
+        TAKER.approveBorrow(address(SPOKE), USDC_ID, address(protector), BORROW_LIMIT);
+        vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
+        protector.setProtection(SPOKE, pairs, TRIGGER_HF, 5 ether, TARGET_HF, DISCOUNT_BPS, 0);
+        vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
+        protector.setProtection(SPOKE, pairs, TRIGGER_HF, TARGET_HF, TARGET_HF, DISCOUNT_BPS, expiry);
+        vm.stopPrank();
+        assertEq(_leverageTrigger(), 0);
+    }
+
+    function test_leverage_skipsZeroRateQuote() external leverageFork {
+        AavePositionProtectionHandler handler = AavePositionProtectionHandler(address(orderParams.handler));
+        vm.expectCall(address(protector), abi.encodeCall(protector.quoteInputs, ()), 0);
+        assertEq(handler.collateralForTarget(address(protector), 0), 0);
+    }
+
+    function test_leverage_skipsSecondCheckInsideBand() external leverageFork {
+        _authorize(5 ether, 2 ether, BORROW_LIMIT);
+        AavePositionProtectionHandler handler = AavePositionProtectionHandler(address(orderParams.handler));
+        vm.expectCall(address(protector), abi.encodeWithSelector(protector.leveragePosition.selector), 0);
+        assertEq(handler.collateralForTarget(address(protector), SPENT), 0);
+    }
+
+    function test_leverage_measuresSupplyOnce() external leverageFork {
+        Fill memory fill = _standardBuy();
+        vm.expectCall(address(SPOKE), abi.encodeCall(ISpoke.getUserSuppliedAssets, (WETH_ID, borrower)), 2);
+        _settle(fill);
+    }
+
+    function test_leverage_healthFactorBand() external leverageFork {
+        _authorize(5 ether, 2 ether, BORROW_LIMIT);
+        {
+            (,, uint64 low, uint64 high, uint64 target,) = protector.config();
+            assertEq(low, TRIGGER_HF);
+            assertEq(high, 5 ether);
+            assertEq(target, 2 ether);
+        }
+        AavePositionProtectionHandler handler = AavePositionProtectionHandler(address(orderParams.handler));
+        assertEq(handler.collateralForTarget(address(protector), SPENT), 0);
+
+        vm.startPrank(borrower);
+        SPOKE.borrow(USDC_ID, 4_400e6, borrower);
+        TAKER.approveWithdraw(address(SPOKE), WETH_ID, address(protector), 5 ether);
+        vm.stopPrank();
+        assertLt(_hf(), TRIGGER_HF);
+        uint256 wethToSell = handler.collateralForTarget(address(protector), SPENT);
+        // Allow one debt share and 1 bp of WETH for rounding.
+        ISpoke.Reserve memory reserve = SPOKE.getReserve(USDC_ID);
+        uint256 principal = wethToSell * SPENT / 1 ether + 1 + reserve.hub.previewRestoreByShares(reserve.assetId, 1);
+        uint256 repay = principal + _premium(principal);
+        uint256 sellLimit = wethToSell + wethToSell / 10_000;
+        deal(address(USDC), address(SETTLEMENT), USDC.balanceOf(address(SETTLEMENT)) + repay);
+        bytes memory input = abi.encode(
+            AavePositionProtectionHandler.Quote(
+                WETH, USDC, sellLimit, repay, keccak256("fork quote"), uint32(block.timestamp + 1)
+            )
+        );
+        _settle(_quote(input, principal, wethToSell));
+        assertApproxEqAbs(_hf(), 2 ether, 1e10);
+        assertEq(_borrowAllowance(), BORROW_LIMIT);
+
+        _addCollateral(WETH_ID, 10 ether);
+        assertGt(_hf(), 5 ether);
+        assertEq(handler.collateralForTarget(address(protector), 0), 0);
+        uint256 wethToBuy = handler.collateralForTarget(address(protector), BORROWED + 1);
+        deal(address(WETH), address(SETTLEMENT), WETH.balanceOf(address(SETTLEMENT)) + wethToBuy);
+        _settleBuy(_buyWeth(LOAN * wethToBuy / 1 ether, SPENT * wethToBuy / 1 ether, wethToBuy));
+        assertEq(handler.collateralForTarget(address(protector), BORROWED), 0);
+        assertApproxEqAbs(_hf(), 2 ether, 1e10);
+    }
+
+    function test_leverage_fullBuyAtTriggerDebtAndTarget() external leverageFork {
+        assertEq(LENDER.FLASHLOAN_PREMIUM_TOTAL(), 5);
+        assertEq(_premium(LOAN), 1_005_000);
+        assertEq(SPENT + _premium(LOAN), BORROWED);
+        assertEq(_usdcDebt(), 7_600_000_001);
+        _authorize(uint64(_hf()), FINAL_HF, BORROWED + 1);
+        Fill memory fill = _buyWeth(LOAN, SPENT, 1 ether);
+        assertEq(_settleBuy(fill), BORROWED + 1);
+        assertEq(_borrowAllowance(), 0);
+        assertEq(_usdcDebt(), FINAL_DEBT);
+        assertEq(_hf(), FINAL_HF);
+        assertEq(SPOKE.getUserSuppliedAssets(WETH_ID, borrower), 11 ether - 2);
+    }
+
+    function testFuzz_leverage_betterPrice(uint32 improvement, bool roundUp) external leverageFork {
+        uint256 principal = roundUp ? LOAN + 1 : LOAN;
+        assertEq(_premium(principal), roundUp ? 1_005_001 : 1_005_000);
+        _authorize(1.5 ether, TARGET_HF, BORROW_LIMIT);
+        Fill memory fill = _buyWeth(principal, SPENT, 1 ether);
+        uint256 snapshot = vm.snapshotState();
+        uint256 regular = _settleBuy(fill);
+        assertTrue(vm.revertToState(snapshot));
+        fill.spent -= bound(improvement, 2, 50e6);
+        assertLt(_settleBuy(fill), regular);
+    }
+
+    function test_leverage_protectionOnlyAndRevocation() external leverageFork {
+        _setProtection(TARGET_HF, LEVERAGE_BPS);
+        uint256 snapshot = vm.snapshotState();
+        Fill memory fill = _standardBuy();
+        assertTrue(vm.revertToState(snapshot));
+        assertTrue(protector.isProtectionActive());
+        _reject(fill, IAavePositionProtector.InvalidConfig.selector);
+        _approveBorrow(BORROW_LIMIT);
+        _reject(fill, IAavePositionProtector.InvalidConfig.selector);
+
+        fill = _standardBuy();
+        _approveBorrow(0);
+        _reject(fill, IAavePositionProtector.InvalidConfig.selector);
+    }
+
+    function test_leverage_protectionChanges() external leverageFork {
+        Fill memory fill = _standardBuy();
+        _setProtection(TARGET_HF, LEVERAGE_BPS);
+        _reject(fill, IAavePositionProtector.InvalidConfig.selector);
+
+        fill = _standardBuy();
+        vm.prank(borrower);
+        protector.cancel();
+        _reject(fill, IAavePositionProtector.InvalidConfig.selector);
+
+        assertEq(_leverageTrigger(), 0);
+        _setProtection(TARGET_HF, LEVERAGE_BPS);
+        _reject(fill, IAavePositionProtector.InvalidConfig.selector);
+    }
+
+    function test_leverage_reusesFiniteAllowanceForNewOrders() external leverageFork {
+        Fill memory fill = _standardBuy();
+        _approveBorrow(type(uint256).max);
+        _reject(fill, IAavePositionProtector.InvalidConfig.selector);
+        _approveBorrow(BORROWED);
+        _reject(fill, IAavePositionProtector.UnexpectedTokenMovement.selector);
+        _approveBorrow(BORROW_LIMIT);
+        _settleBuy(fill);
+        assertGt(_borrowAllowance(), BORROWED);
+        assertGt(_hf(), 1.5 ether);
+        assertEq(_leverageTrigger(), 1.5 ether);
+        _reject(fill, bytes("Settlement reverted"));
+        _settleBuy(_buyWeth(LOAN + 1, SPENT, 1 ether));
+    }
+
+    function test_leverage_expiry() external leverageFork {
+        Fill memory fill = _standardBuy();
+        vm.warp(fill.order.validTo);
+        // Keep the order live for one second past the original consent.
+        uint256 snapshot = vm.snapshotState();
+        _authorize(1.5 ether, TARGET_HF, BORROW_LIMIT);
+        Fill memory live = _buyWeth(LOAN, SPENT, 1 ether);
+        assertTrue(vm.revertToState(snapshot));
+        assertGt(live.order.validTo, block.timestamp);
+        assertFalse(protector.isProtectionActive());
+        _reject(live, IAavePositionProtector.InvalidConfig.selector);
+    }
+
+    function test_leverage_missedTrigger() external leverageFork {
+        uint64 trigger = uint64(_hf() + 1);
+        _authorize(trigger, TARGET_HF, BORROW_LIMIT);
+        uint256 snapshot = vm.snapshotState();
+        _addCollateral(WETH_ID, 0.1 ether);
+        Fill memory fill = _buyWeth(LOAN, SPENT, 1 ether);
+        assertTrue(vm.revertToState(snapshot));
+        assertEq(_hf() + 1, trigger);
+        _reject(fill, abi.encodeWithSelector(IAavePositionProtector.IneligibleHealthFactor.selector, _hf()));
+    }
+
+    function test_leverage_priceIncludesPremium() external leverageFork {
+        Fill memory fill = _standardBuy();
+        IPriceOracle oracle = IPriceOracle(SPOKE.ORACLE());
+        uint256 maxCost =
+            oracle.getReservePrice(WETH_ID) * (10_000 + LEVERAGE_BPS) * 1e6 / (oracle.getReservePrice(USDC_ID) * 10_000);
+        fill.spent = maxCost - _premium(LOAN) + 1;
+        _reject(fill, AaveV4PositionProtector.PriceExceeded.selector);
+        fill.spent -= 1;
+        _settleBuy(fill);
+    }
+
+    function test_leverage_limitsByOne() external leverageFork {
+        // The rounded debt increase is one unit higher than the amount borrowed.
+        _authorize(1.5 ether, TARGET_HF, BORROWED);
+        _approveBorrow(BORROW_LIMIT);
+        _reject(_buyWeth(LOAN, SPENT, 1 ether), AaveV4PositionProtector.DebtExceeded.selector);
+
+        _authorize(1.8 ether, FINAL_HF + 1, BORROW_LIMIT);
+        _reject(
+            _buyWeth(LOAN, SPENT, 1 ether),
+            abi.encodeWithSelector(IAavePositionProtector.TargetHealthFactorMissed.selector, FINAL_HF)
+        );
+    }
+
+    function test_leverage_eligibility() external leverageFork {
+        Fill memory fill = _standardBuy();
+        ISpoke.Reserve memory reserve = SPOKE.getReserve(USDC_ID);
+        reserve.flags = ReserveFlags.wrap(ReserveFlags.unwrap(reserve.flags) & ~ReserveFlagsMap.BORROWABLE_MASK);
+        vm.mockCall(address(SPOKE), abi.encodeCall(ISpoke.getReserve, (USDC_ID)), abi.encode(reserve));
+        _reject(fill, IAavePositionProtector.UnsupportedPosition.selector);
+        vm.clearMockedCalls();
+
+        uint256 snapshot = vm.snapshotState();
+        _addCollateral(WSTETH_ID, 10 ether);
+        vm.prank(borrower);
+        SPOKE.setUsingAsCollateral(WETH_ID, false, borrower);
+        assertGt(_hf(), _leverageTrigger());
+        _reject(fill, IAavePositionProtector.UnsupportedPosition.selector);
+        assertTrue(vm.revertToState(snapshot));
+
+        uint256 debt = _usdcDebt();
+        deal(address(USDC), borrower, debt);
+        vm.startPrank(borrower);
+        USDC.approve(address(SPOKE), debt);
+        SPOKE.repay(USDC_ID, debt, borrower);
+        vm.stopPrank();
+        assertEq(_usdcDebt(), 0);
+        _reject(fill, IAavePositionProtector.UnsupportedPosition.selector);
+    }
+
+    function _addCollateral(uint256 id, uint256 amount) internal {
+        IERC20 token = IERC20(SPOKE.getReserve(id).underlying);
+        deal(address(token), borrower, amount);
+        vm.startPrank(borrower);
+        token.approve(address(SPOKE), amount);
+        SPOKE.supply(id, amount, borrower);
+        vm.stopPrank();
+    }
+
+    function _approveBorrow(uint256 amount) internal {
+        vm.prank(borrower);
+        TAKER.approveBorrow(address(SPOKE), USDC_ID, address(protector), amount);
+    }
+
+    function _authorize(uint64 trigger, uint64 target, uint256 allowance) internal {
+        _approveBorrow(allowance);
+        (, IAavePositionProtector.ReservePairV4[] memory pairs) = protector.getConfig();
+        vm.prank(borrower);
+        protector.setProtection(SPOKE, pairs, TRIGGER_HF, trigger, target, LEVERAGE_BPS, uint32(block.timestamp + 1));
+    }
+
+    function _leverageTrigger() internal view returns (uint64 trigger) {
+        (,,, trigger,,) = protector.config();
+    }
+
+    function _standardBuy() internal returns (Fill memory) {
+        _authorize(1.5 ether, TARGET_HF, BORROW_LIMIT);
+        return _buyWeth(LOAN, SPENT, 1 ether);
+    }
+
+    function _buyWeth(uint256 loan, uint256 spent, uint256 weth) internal view returns (Fill memory) {
+        bytes memory input = abi.encode(
+            AavePositionProtectionHandler.Quote(
+                USDC, WETH, loan, weth, keccak256("fork quote"), uint32(block.timestamp + 1)
+            )
+        );
+        return _quote(input, loan, spent);
+    }
+
+    function _premium(uint256 principal) internal view returns (uint256) {
+        return (principal * LENDER.FLASHLOAN_PREMIUM_TOTAL() + 9_999) / 10_000;
+    }
+
+    function _usdcDebt() internal view returns (uint256) {
+        return SPOKE.getUserTotalDebt(USDC_ID, borrower);
+    }
+
+    function _borrowAllowance() internal view returns (uint256) {
+        return TAKER.borrowAllowance(address(SPOKE), USDC_ID, borrower, address(protector));
+    }
+
+    function _hf() internal view returns (uint256) {
+        return SPOKE.getUserAccountData(borrower).healthFactor;
+    }
+
+    function _unrelatedState() internal view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                SPOKE.getUserSuppliedShares(WSTETH_ID, borrower),
+                SPOKE.getUserPosition(GHO_ID, borrower).drawnShares,
+                USDC.balanceOf(borrower),
+                WETH.balanceOf(borrower),
+                TAKER.withdrawAllowance(address(SPOKE), WETH_ID, borrower, address(protector))
+            )
+        );
+    }
+
+    function _checkBalancesAndApprovals() internal view {
+        address owner = address(protector);
+        assertEq(USDC.balanceOf(owner), 20e6);
+        assertEq(WETH.balanceOf(owner), 0.1 ether);
+        assertEq(USDC.allowance(owner, address(LENDER)), 0);
+        assertEq(USDC.allowance(owner, address(GIVER)), 0);
+        assertEq(WETH.allowance(owner, address(SETTLEMENT.vaultRelayer())), 0);
+        assertEq(USDC.allowance(owner, address(SETTLEMENT.vaultRelayer())), 0);
+        assertEq(WETH.allowance(owner, address(GIVER)), 0);
+        assertEq(WETH.allowance(address(GIVER), address(SPOKE)), 0);
+    }
+
+    function _settleBuy(Fill memory fill) internal returns (uint256 increase) {
+        assertEq(fill.order.receiver, address(protector));
+        assertEq(address(fill.order.sellToken), address(USDC));
+        assertEq(address(fill.order.buyToken), address(WETH));
+        assertFalse(fill.order.partiallyFillable);
+        assertEq(fill.order.kind, GPv2Order.KIND_BUY);
+        assertEq(fill.order.feeAmount, 0);
+        uint256 debtBefore = _usdcDebt();
+        uint256 allowanceBefore = _borrowAllowance();
+        uint256 wethBefore = SPOKE.getUserSuppliedAssets(WETH_ID, borrower);
+        uint256 poolBefore = USDC.balanceOf(aUsdc);
+        uint256 settlementBefore = USDC.balanceOf(address(SETTLEMENT));
+        bytes32 unrelatedBefore = _unrelatedState();
+
+        uint256 premium = _premium(fill.principal);
+        uint256 borrowed = fill.spent + premium;
+        uint256 repayment = fill.principal + premium;
+        vm.expectCall(
+            address(TAKER),
+            abi.encodeCall(ITakerPositionManager.borrowOnBehalfOf, (address(SPOKE), USDC_ID, borrowed, borrower)),
+            1
+        );
+        vm.expectCall(address(USDC), abi.encodeCall(IERC20.transferFrom, (address(protector), aUsdc, repayment)));
+        _settle(fill);
+
+        assertEq(SETTLEMENT.filledAmount(fill.uid), fill.order.buyAmount);
+        assertEq(USDC.balanceOf(address(SETTLEMENT)) - settlementBefore, fill.spent);
+        assertEq(USDC.balanceOf(aUsdc) - poolBefore, premium);
+        assertApproxEqAbs(SPOKE.getUserSuppliedAssets(WETH_ID, borrower) - wethBefore, fill.order.buyAmount, 2);
+        increase = _usdcDebt() - debtBefore;
+        assertApproxEqAbs(increase, borrowed, 1);
+        assertEq(allowanceBefore - _borrowAllowance(), increase);
+        assertEq(_unrelatedState(), unrelatedBefore);
+        assertGt(_leverageTrigger(), 0);
+        assertTrue(protector.isProtectionActive());
+        assertTrue(REGISTRY.singleOrders(address(protector), REGISTRY.hash(orderParams)));
+        _checkBalancesAndApprovals();
+    }
+
+    function _positionSnapshot(bytes memory uid) internal view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                SPOKE.getUserPosition(WETH_ID, borrower),
+                SPOKE.getUserPosition(USDC_ID, borrower),
+                _unrelatedState(),
+                _borrowAllowance(),
+                _leverageTrigger(),
+                SETTLEMENT.filledAmount(uid),
+                USDC.balanceOf(aUsdc),
+                WETH.balanceOf(address(SETTLEMENT)),
+                USDC.balanceOf(address(SETTLEMENT))
+            )
+        );
+    }
+
+    function _reject(Fill memory fill, bytes4 reason) internal {
+        _reject(fill, abi.encodePacked(reason));
+    }
+
+    function _reject(Fill memory fill, bytes memory reason) internal {
+        bytes32 beforeAttempt = _positionSnapshot(fill.uid);
+        vm.expectRevert(reason);
+        _settle(fill);
+        assertEq(_positionSnapshot(fill.uid), beforeAttempt);
+        _checkBalancesAndApprovals();
     }
 }

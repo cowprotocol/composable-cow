@@ -57,7 +57,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         onlyBorrower
         whenIdle
     {
-        require(pairs_.length != 0, InvalidConfig());
+        require(pairs_.length != 0 && newConfig.leverageTriggerHF == 0, InvalidConfig());
         // A registered Aave market must identify this Pool as its own.
         IPool pool = IPool(newConfig.market);
         require(_isRegisteredPool(pool), UnsupportedPosition());
@@ -216,7 +216,7 @@ contract AaveV3PositionProtector is BaseAavePositionProtector {
         p.allowance = aToken.allowance(account, address(this));
 
         // The sale needs an aToken approval and a health factor at or below the borrower's trigger.
-        if (p.allowance == 0 || !_isInTriggerRange(p.healthFactor, config.triggerHF)) return p;
+        if (p.allowance == 0 || !_isInTriggerRange(p.healthFactor, config.deleverageTriggerHF)) return p;
 
         // Allow for the cost of one extra share when quoting how much collateral the borrower can sell.
         p.collateralBalance = _balance(aToken, account);
