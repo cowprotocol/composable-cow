@@ -150,6 +150,8 @@ For a TWAP with `t0 == 0`, calling `createWithContext` again can change the star
 
 ## Aave position protection
 
+[Run the V3 and V4 repayment tests locally](test/aave/integration/README.md) with `python3 test/aave/integration/fork.py`.
+
 Each Protector owns a standing CoW order for one borrower. The borrower can register before borrowing or granting a withdrawal allowance. Ask the Watchtower operator to allowlist the Protector before calling `setProtection`. If you already registered it, call `setProtection` again after enrollment so Watchtower sees the event.
 
 1. The borrower registers the market, approved pairs, trigger and target health factors, maximum oracle price discount, and optional expiry.
