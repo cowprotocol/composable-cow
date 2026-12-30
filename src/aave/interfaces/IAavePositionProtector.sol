@@ -52,7 +52,7 @@ interface IAavePositionProtector {
         uint32 expiry;
         /// @notice Trigger at or below this health factor, with 1 written as 1e18.
         uint64 triggerHF;
-        /// @notice Health factor the order must reach by its final fill, with 1 written as 1e18.
+        /// @notice Fill-or-kill target health factor, scaled by 1e18.
         uint64 targetHF;
         /// @notice Largest allowed discount on collateral sold, in basis points below the oracle price.
         uint16 maxOraclePriceDiscountBps;
@@ -118,7 +118,7 @@ interface IAavePositionProtector {
     /// @return market V3 Pool or V4 Spoke, or zero if no config is registered.
     /// @return expiry Unix time when the config ends, or zero for no expiry.
     /// @return triggerHF Health factor at or below which a fill can execute, scaled by 1e18.
-    /// @return targetHF Minimum health factor at the final fill, scaled by 1e18.
+    /// @return targetHF Minimum health factor for fill-or-kill orders, scaled by 1e18.
     /// @return maxOraclePriceDiscountBps Largest allowed discount from the oracle price, in basis points.
     function config()
         external

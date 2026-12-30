@@ -168,11 +168,10 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
         uint256 finalHF = _healthFactor(config.market);
 
         // Settlement tracks the cumulative BUY. This loan must cover exactly one fill.
-        uint256 filled = SETTLEMENT.filledAmount(uid);
-        require(filled == filledBefore + trade.executedAmount, InvalidLoan());
+        require(SETTLEMENT.filledAmount(uid) == filledBefore + trade.executedAmount, InvalidLoan());
 
-        // A full or final fill must reach the target. An intermediate fill must improve health.
-        if (filled == trade.buyAmount) {
+        (, bool partiallyFillable,,,) = GPv2Trade.extractFlags(trade.flags);
+        if (!partiallyFillable) {
             require(finalHF >= config.targetHF, TargetHealthFactorMissed(finalHF));
         } else {
             require(finalHF > position.healthFactor, IneligibleHealthFactor(finalHF));
@@ -407,9 +406,11 @@ abstract contract BaseAavePositionProtector is ERC1271Forwarder, IAavePositionPr
                 InvalidOrderExpiry()
             );
 
+            // Settlement ignores executedAmount for fill-or-kill orders.
+            if (!order.partiallyFillable) trade.executedAmount = trade.buyAmount;
             require(
-                order.partiallyFillable && order.kind == GPv2Order.KIND_BUY && trade.receiver == address(this)
-                    && trade.feeAmount == 0 && trade.executedAmount != 0 && trade.executedAmount <= trade.buyAmount,
+                order.kind == GPv2Order.KIND_BUY && trade.receiver == address(this) && trade.feeAmount == 0
+                    && trade.executedAmount != 0 && trade.executedAmount <= trade.buyAmount,
                 InvalidLoan()
             );
             // Hash the signed totals. executedAmount belongs to this fill and is excluded from the digest.

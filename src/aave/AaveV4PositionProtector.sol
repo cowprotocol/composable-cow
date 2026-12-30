@@ -58,7 +58,7 @@ contract AaveV4PositionProtector is BaseAavePositionProtector {
     /// @param spoke Where the borrower holds the position.
     /// @param pairs_ Collateral and debt reserve IDs approved together.
     /// @param triggerHF Each fill requires a health factor at or below this value (1 is written as 1e18).
-    /// @param targetHF Minimum health factor after the final fill (1 is written as 1e18).
+    /// @param targetHF Minimum health factor after a fill-or-kill order (1 is written as 1e18).
     /// @param maxOraclePriceDiscountBps How far below the oracle price the sale can go, in basis points.
     /// @param expiry Unix time when the config ends, or zero to keep it open.
     function setProtection(

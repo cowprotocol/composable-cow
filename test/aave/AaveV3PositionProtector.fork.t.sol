@@ -57,6 +57,7 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
     address internal borrower;
     IConditionalOrder.ConditionalOrderParams internal orderParams;
     AaveV3PositionProtector internal protector;
+    bool internal partiallyFillable = true;
     IERC20 internal aWeth;
     IERC20 internal variableUsdc;
     uint256 internal principal;
@@ -174,7 +175,8 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
                 limit,
                 buyAmount,
                 bytes32(0),
-                uint32(block.timestamp + 5 minutes)
+                uint32(block.timestamp + 5 minutes),
+                partiallyFillable
             )
         );
         (fill.order, fill.signature) =
@@ -478,6 +480,7 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         uint256 debt = variableUsdc.balanceOf(borrower);
         uint256 supplied = aWeth.balanceOf(borrower);
 
+        partiallyFillable = false;
         Fill memory fill = _previewFill(sellLimit);
         vm.expectPartialRevert(IAavePositionProtector.TargetHealthFactorMissed.selector);
         _settle(fill);

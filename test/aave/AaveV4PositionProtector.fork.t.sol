@@ -70,6 +70,7 @@ contract AaveV4PositionProtectorForkTest is Test {
     address internal borrower;
     IConditionalOrder.ConditionalOrderParams internal orderParams;
     AaveV4PositionProtector internal protector;
+    bool internal partiallyFillable = true;
 
     modifier onFork() {
         vm.skip(!forkEnabled);
@@ -387,6 +388,7 @@ contract AaveV4PositionProtectorForkTest is Test {
         uint256 debt = SPOKE.getUserTotalDebt(USDC_ID, borrower);
         uint256 supplied = SPOKE.getUserSuppliedAssets(WETH_ID, borrower);
 
+        partiallyFillable = false;
         Fill memory fill = _previewFill(SELL_LIMIT);
         vm.expectPartialRevert(IAavePositionProtector.TargetHealthFactorMissed.selector);
         _settle(fill);
@@ -562,9 +564,10 @@ contract AaveV4PositionProtectorForkTest is Test {
 
     function _previewFill(uint256 sellLimit) internal view returns (Fill memory fill) {
         uint256 premium = PRINCIPAL * LENDER.FLASHLOAN_PREMIUM_TOTAL() / 10_000;
+        uint32 validTo = uint32(block.timestamp + 5 minutes);
         bytes memory input = abi.encode(
             AavePositionProtectionHandler.Quote(
-                WETH, USDC, sellLimit, PRINCIPAL + premium, keccak256("fork quote"), uint32(block.timestamp + 5 minutes)
+                WETH, USDC, sellLimit, PRINCIPAL + premium, keccak256("fork quote"), validTo, partiallyFillable
             )
         );
         (fill.order, fill.signature) =
