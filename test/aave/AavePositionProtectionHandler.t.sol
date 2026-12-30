@@ -85,6 +85,13 @@ contract AavePositionProtectionHandlerTest is Test {
         handler.getTradeableOrder(protector, address(0), 0, "", input);
     }
 
+    function test_revertWhen_legacyQuoteHasNoFillMode() external {
+        AavePositionProtectionHandler.Quote memory q = _defaultQuote();
+        bytes memory input = abi.encode(q.sellToken, q.buyToken, q.sellAmount, q.buyAmount, q.appData, q.validTo);
+        vm.expectRevert(AavePositionProtectionHandler.InvalidOrderLength.selector);
+        handler.getTradeableOrder(protector, address(0), 0, "", input);
+    }
+
     function testFuzz_buildsOrderFromQuote(AavePositionProtectionHandler.Quote memory quote) external {
         vm.assume(
             address(quote.sellToken) != address(0) && address(quote.buyToken) != address(0)
@@ -106,7 +113,7 @@ contract AavePositionProtectionHandlerTest is Test {
         assertEq(order.appData, quote.appData);
         assertEq(order.feeAmount, 0);
         assertEq(order.kind, GPv2Order.KIND_BUY);
-        assertTrue(order.partiallyFillable);
+        assertEq(order.partiallyFillable, quote.partiallyFillable);
         assertEq(order.sellTokenBalance, GPv2Order.BALANCE_ERC20);
         assertEq(order.buyTokenBalance, GPv2Order.BALANCE_ERC20);
     }
@@ -144,7 +151,8 @@ contract AavePositionProtectionHandlerTest is Test {
             sellAmount: sellAmount,
             buyAmount: buyAmount,
             appData: keccak256("quote"),
-            validTo: 3600
+            validTo: 3600,
+            partiallyFillable: true
         });
     }
 }

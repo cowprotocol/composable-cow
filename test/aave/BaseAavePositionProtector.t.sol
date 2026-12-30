@@ -62,6 +62,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     MockBaseAavePositionProtector internal protector;
     GPv2Trade.Data[] internal quotedTrades;
     bool internal repeatLenderCallback;
+    bool internal partiallyFillable = true;
 
     IAavePositionProtector.TokenPair internal pair;
 
@@ -296,7 +297,9 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         uint256 prefundedDebtTokens = 9;
         deal(address(token0), address(protector), prefundedCollateral);
         deal(address(token1), address(protector), prefundedDebtTokens);
+        partiallyFillable = false;
         GPv2Trade.Data[] memory trades = _singleTrade();
+        trades[0].executedAmount = 0;
 
         (GPv2Order.Data memory order,) = _quote(DEFAULT_APP_DATA);
         bytes32 digest = GPv2Order.hash(order, settlement.domainSeparator());
@@ -373,6 +376,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
 
     function test_revertWhen_TargetHealthFactorMissed_fillRollsBack() external {
         protector.setHealthFactors(TRIGGER_HF, HF_ABOVE_TRIGGER);
+        partiallyFillable = false;
         GPv2Trade.Data[] memory trades = _singleTrade();
 
         vm.expectRevert(
@@ -508,8 +512,9 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
     }
 
     function _quote(bytes32 appData) internal view returns (GPv2Order.Data memory order, bytes memory signature) {
-        AavePositionProtectionHandler.Quote memory quote =
-            AavePositionProtectionHandler.Quote(token0, token1, SELL_LIMIT, BUY_AMOUNT, appData, ORDER_VALID_TO);
+        AavePositionProtectionHandler.Quote memory quote = AavePositionProtectionHandler.Quote(
+            token0, token1, SELL_LIMIT, BUY_AMOUNT, appData, ORDER_VALID_TO, partiallyFillable
+        );
         return registry.getTradeableOrderWithSignature(
             address(protector),
             IConditionalOrder.ConditionalOrderParams(HANDLER, 0, ""),
@@ -650,7 +655,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         assertEq(token1.balanceOf(BORROWER), 0);
     }
 
-    function test_partialBuyWaitsForTriggerAndRequiresTargetOnLastFill() external {
+    function test_partialBuyWaitsForTriggerAndChecksLastFillLimit() external {
         (GPv2Order.Data memory order,) = _quote(DEFAULT_APP_DATA);
         (GPv2Trade.Data[] memory trades, bytes memory uid) = _firstPartialFill(HF_ABOVE_TRIGGER);
         GPv2Interaction.Data[][3] memory interactions;
@@ -662,16 +667,13 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         );
         _fill(trades, interactions, 16);
 
-        // Once the trigger is met again, the original BUY can finish only at the target.
-        protector.setHealthFactors(TRIGGER_HF, HF_ABOVE_TRIGGER);
+        protector.setHealthFactors(TRIGGER_HF, TRIGGER_HF);
         assertTrue(protector.isProtectionNeeded(address(order.sellToken), address(order.buyToken), order.validTo));
-        vm.expectRevert(
-            abi.encodeWithSelector(IAavePositionProtector.TargetHealthFactorMissed.selector, HF_ABOVE_TRIGGER)
-        );
+        vm.expectRevert(abi.encodeWithSelector(IAavePositionProtector.IneligibleHealthFactor.selector, TRIGGER_HF));
         _fill(trades, interactions, 16);
         assertEq(settlement.filledAmount(uid), 30);
         assertEq(protector.quoteInputs()[0].position.debt, INITIAL_DEBT - 24);
-        protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
+        protector.setHealthFactors(TRIGGER_HF, HF_ABOVE_TRIGGER);
         // The 25-unit debit fits the remaining budget of 35 but exceeds this fill's limit of 20.
         protector.setOraclePrices(1, 2, TOKEN_DECIMALS, TOKEN_DECIMALS);
         protector.setWithdrawalRounding(15);
@@ -692,6 +694,10 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         GPv2Interaction.Data[][3] memory interactions;
         vm.expectRevert(abi.encodeWithSelector(IAavePositionProtector.IneligibleHealthFactor.selector, TRIGGER_HF));
         _fill(trades, interactions, 16);
+
+        protector.setHealthFactors(TRIGGER_HF, HF_ABOVE_TRIGGER);
+        _fill(quotedTrades);
+        assertEq(protector.quoteInputs()[0].position.debt, INITIAL_DEBT - PRINCIPAL);
     }
 
     function test_expiredRemainderCannotFillEvenAtTrigger() external {

@@ -9,7 +9,7 @@ import {IERC20} from "cowprotocol/contracts/interfaces/IERC20.sol";
 import {BaseConditionalOrder} from "../BaseConditionalOrder.sol";
 import {IConditionalOrder, IConditionalOrderGenerator} from "../interfaces/IConditionalOrder.sol";
 
-/// @notice Builds a partially fillable buy order for the debt token needed to repay a flash loan.
+/// @notice Builds a buy order for the debt token needed to repay a flash loan.
 /// @author CoW Foundation
 contract AavePositionProtectionHandler is BaseConditionalOrder {
     error InvalidOrderLength();
@@ -34,6 +34,8 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
         bytes32 appData;
         /// @notice Unix timestamp when the CoW order expires.
         uint32 validTo;
+        /// @notice Allow completion below target if each fill improves health.
+        bool partiallyFillable;
     }
 
     /// @inheritdoc IConditionalOrderGenerator
@@ -43,8 +45,7 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
         override
         returns (GPv2Order.Data memory order)
     {
-        // Quote has six static ABI words.
-        require(offchainInput.length == 6 * 32, InvalidOrderLength());
+        require(offchainInput.length == 7 * 32, InvalidOrderLength());
         Quote memory quote = abi.decode(offchainInput, (Quote));
         require(address(quote.sellToken) != address(0), ZeroSellToken());
         require(address(quote.buyToken) != address(0), ZeroBuyToken());
@@ -71,7 +72,7 @@ contract AavePositionProtectionHandler is BaseConditionalOrder {
             appData: quote.appData,
             feeAmount: 0, // Watchtower includes the CoW fee in sellAmount.
             kind: GPv2Order.KIND_BUY,
-            partiallyFillable: true,
+            partiallyFillable: quote.partiallyFillable,
             sellTokenBalance: GPv2Order.BALANCE_ERC20,
             buyTokenBalance: GPv2Order.BALANCE_ERC20
         });

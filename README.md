@@ -164,7 +164,7 @@ Each Protector owns a standing CoW order for one borrower. The borrower can regi
    1. The Protector borrows the debt token from Aave to repay the borrower's position debt.
    2. CoW sells up to that fill’s share of the approved collateral to cover the loan and fee.
    3. Aave collects repayment.
-   4. Every fill must start at or below the trigger and reduce debt. Intermediate fills must improve the health factor. The final fill must reach the target.
+   4. Every fill must start at or below the trigger and reduce debt. Any caller can set `partiallyFillable` to allow completion below target if each fill improves health. Otherwise one fill must reach the target.
 
 Settlement tracks the filled amount. If the first 40 of 100 units lift the health factor above the trigger, the remaining 60 can execute only if the position returns to the trigger or below before expiry.
 
