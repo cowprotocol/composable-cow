@@ -119,7 +119,7 @@ abstract contract AaveV3PositionProtectorForkFixture is Test {
         vm.prank(borrower);
         _setPair(
             IAavePositionProtector.PositionProtectionConfig(
-                address(pool), 0, TRIGGER_HF, targetHF, maxOraclePriceDiscountBps
+                address(pool), 0, TRIGGER_HF, 0, targetHF, maxOraclePriceDiscountBps
             )
         );
     }
@@ -272,7 +272,7 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
 
     function test_success_protectsPositionThatStartsBelowLiquidationThreshold() external onFork {
         IAavePositionProtector.PositionProtectionConfig memory config = protector.quoteInputs()[0].config;
-        config.triggerHF = 1.1 ether;
+        config.deleverageTriggerHF = 1.1 ether;
         config.targetHF = 1.4 ether;
         vm.prank(borrower);
         _setPair(config);
@@ -318,7 +318,7 @@ contract AaveV3PositionProtectorForkTest is AaveV3PositionProtectorForkFixture {
         vm.startPrank(borrower);
         usdc.approve(address(pool), repayment);
         pool.repay(address(usdc), repayment, VARIABLE, borrower);
-        _setPair(IAavePositionProtector.PositionProtectionConfig(address(pool), 0, 4 ether, 4.1 ether, DISCOUNT_BPS));
+        _setPair(IAavePositionProtector.PositionProtectionConfig(address(pool), 0, 4 ether, 0, 4.1 ether, DISCOUNT_BPS));
         vm.stopPrank();
         uint256 remaining = variableUsdc.balanceOf(borrower);
         assertLt(remaining, principal);

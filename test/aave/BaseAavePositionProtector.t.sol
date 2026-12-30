@@ -93,7 +93,8 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         protector.setProtection(
             IAavePositionProtector.PositionProtectionConfig({
                 market: address(this),
-                triggerHF: TRIGGER_HF,
+                deleverageTriggerHF: TRIGGER_HF,
+                leverageTriggerHF: 0,
                 targetHF: TARGET_HF,
                 expiry: 0,
                 maxOraclePriceDiscountBps: 0
@@ -184,7 +185,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         vm.prank(BORROWER);
         protector.cancel();
 
-        (address market,,,,) = protector.config();
+        (address market,,,,,) = protector.config();
         assertEq(market, address(0));
         assertFalse(protector.isProtectionActive());
     }
@@ -199,7 +200,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         vm.warp(config.expiry);
 
         // The config has expired, but the registry still holds the order.
-        (address market, uint32 expiry,,,) = protector.config();
+        (address market, uint32 expiry,,,,) = protector.config();
         assertEq(market, config.market);
         assertEq(expiry, config.expiry);
         assertFalse(protector.isProtectionActive());
@@ -714,7 +715,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         vm.expectRevert(IAavePositionProtector.InvalidConfig.selector);
         _fill(trades, interactions, 16);
 
-        config.triggerHF = TRIGGER_HF - 1;
+        config.deleverageTriggerHF = TRIGGER_HF - 1;
         vm.prank(BORROWER);
         protector.setProtection(config, pair);
         protector.setHealthFactors(TRIGGER_HF, TARGET_HF);
@@ -722,7 +723,7 @@ contract BaseAavePositionProtectorTest is CoWProtocol {
         _fill(trades, interactions, 16);
         assertEq(settlement.filledAmount(uid), 30);
 
-        protector.setHealthFactors(config.triggerHF, TARGET_HF);
+        protector.setHealthFactors(config.deleverageTriggerHF, TARGET_HF);
         _fill(trades, interactions, 16);
         assertEq(settlement.filledAmount(uid), BUY_AMOUNT);
     }

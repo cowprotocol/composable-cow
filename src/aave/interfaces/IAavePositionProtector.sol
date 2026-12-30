@@ -51,10 +51,12 @@ interface IAavePositionProtector {
         /// @notice Unix expiry time, or zero for no expiry.
         uint32 expiry;
         /// @notice Trigger at or below this health factor, with 1 written as 1e18.
-        uint64 triggerHF;
+        uint64 deleverageTriggerHF;
+        /// @notice V4 can increase leverage at or above this health factor. Zero disables it.
+        uint64 leverageTriggerHF;
         /// @notice Health factor the order must reach by its final fill, with 1 written as 1e18.
         uint64 targetHF;
-        /// @notice Largest allowed discount on collateral sold, in basis points below the oracle price.
+        /// @notice Maximum discount when selling collateral or premium when buying it, in basis points.
         uint16 maxOraclePriceDiscountBps;
     }
 
@@ -97,7 +99,7 @@ interface IAavePositionProtector {
     error InvalidOrderExpiry();
     /// @notice Unsupported token pair or too little collateral for the sale.
     error UnsupportedPosition();
-    /// @notice The position is above the trigger or a partial fill failed to improve health.
+    /// @notice The health factor missed the trigger or moved in the wrong direction.
     error IneligibleHealthFactor(uint256 healthFactor);
     /// @notice The borrower approved too little collateral for the sale or withdrawal.
     error InsufficientCollateralAllowance();
@@ -117,13 +119,21 @@ interface IAavePositionProtector {
     /// @notice Returns the borrower's saved config, even after expiry.
     /// @return market V3 Pool or V4 Spoke, or zero if no config is registered.
     /// @return expiry Unix time when the config ends, or zero for no expiry.
-    /// @return triggerHF Health factor at or below which a fill can execute, scaled by 1e18.
+    /// @return deleverageTriggerHF Health factor at or below which debt can be repaid, scaled by 1e18.
+    /// @return leverageTriggerHF Health factor at or above which V4 can buy collateral, or zero.
     /// @return targetHF Minimum health factor at the final fill, scaled by 1e18.
     /// @return maxOraclePriceDiscountBps Largest allowed discount from the oracle price, in basis points.
     function config()
         external
         view
-        returns (address market, uint32 expiry, uint64 triggerHF, uint64 targetHF, uint16 maxOraclePriceDiscountBps);
+        returns (
+            address market,
+            uint32 expiry,
+            uint64 deleverageTriggerHF,
+            uint64 leverageTriggerHF,
+            uint64 targetHF,
+            uint16 maxOraclePriceDiscountBps
+        );
 
     /// @notice Checks all approved pairs in registration order.
     /// @return inputs Config and position, plus prices and loan terms when a sale is possible.
